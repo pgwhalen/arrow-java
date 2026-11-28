@@ -146,6 +146,10 @@ class ArrowMessage implements AutoCloseable {
   // Whether the body buffers are compressed, i.e. owned by this message alone; see
   // getCompressedBody().
   private final boolean compressed;
+  // Set by the writer before a compressed message is handed to gRPC; nullable.
+  private volatile CompressedBodyHolder compressedBodies;
+  // A copy of the compressed body, once its Arrow buffers are released; guarded by this; nullable.
+  private List<byte[]> heapBody;
   private final boolean tryZeroCopyWrite;
 
   public ArrowMessage(FlightDescriptor descriptor, Schema schema, IpcOption option) {
@@ -252,6 +256,28 @@ class ArrowMessage implements AutoCloseable {
    */
   List<ArrowBuf> getCompressedBody() {
     return compressed ? bufs : ImmutableList.of();
+  }
+
+  /** Have the holder release the compressed body, if any, of the streams this serializes to. */
+  void setCompressedBodyHolder(CompressedBodyHolder compressedBodies) {
+    this.compressedBodies = compressedBodies;
+  }
+
+  /**
+   * Copy the compressed body to the heap, so that this message can still be serialized after its
+   * Arrow buffers are released. The caller must hold a reference to them.
+   */
+  synchronized void moveCompressedBodyToHeap() {
+    if (!compressed || heapBody != null) {
+      return;
+    }
+    final List<byte[]> copy = new ArrayList<>(bufs.size());
+    for (ArrowBuf buf : bufs) {
+      final byte[] bytes = new byte[(int) buf.readableBytes()];
+      buf.getBytes(buf.readerIndex(), bytes);
+      copy.add(bytes);
+    }
+    heapBody = copy;
   }
 
   public MessageMetadataResult asSchemaMessage() {
@@ -469,9 +495,43 @@ class ArrowMessage implements AutoCloseable {
    *
    * <p>Implicitly, this transfers ownership of the contained buffers to the InputStream.
    *
+   * <p><b>Known issue, GH-0000.</b> gRPC's marshaller contract treats a message as an immutable
+   * value: gRPC may call this after {@code onNext} has returned (while a client call connects),
+   * more than once (when a client call is retried, all messages sent so far are replayed), and may
+   * read the stream later (the in-process transport). This class does not meet that contract,
+   * whether or not the body is compressed:
+   *
+   * <ol>
+   *   <li>An uncompressed body written without zero-copy is wrapped without taking a reference, so
+   *       a stream read after the writer has refilled its root silently returns whatever is there
+   *       by then. (Streams of compressed and zero-copy bodies do hold references.)
+   *   <li>Serializing consumes the header buffer, so serializing again sends an empty IPC header.
+   *   <li>The writer closes the message right after {@code onNext}, and refills its root, so when
+   *       the message is serialized again its body may have been freed. That throws on gRPC's
+   *       executor, which only logs it, and the call hangs.
+   * </ol>
+   *
+   * <p>GH-0000 will make the message an owned, repeatable value, so that its lifetime follows gRPC
+   * rather than the writer: serializing will copy the header from a duplicate; every stream will
+   * hold references to its body, as only compressed and zero-copy streams do now; clients will keep
+   * each message's buffers until the call commits or ends (see {@link CompressedBodyHolder}); and a
+   * failure to serialize will cancel the call with that error instead of hanging it.
+   *
    * @return InputStream
    */
   private InputStream asInputStream() {
+    if (!compressed) {
+      return serialize();
+    }
+    // Don't let the body be moved to the heap and released while it is being wrapped.
+    synchronized (this) {
+      final InputStream stream = serialize();
+      final CompressedBodyHolder holder = compressedBodies;
+      return holder == null || heapBody != null ? stream : holder.track(stream);
+    }
+  }
+
+  private InputStream serialize() {
     if (message == null) {
       // If we have no IPC message, it's a pure-metadata message
       final FlightData.Builder builder = FlightData.newBuilder();
@@ -520,11 +580,15 @@ class ArrowMessage implements AutoCloseable {
       cos.writeTag(FlightData.DATA_BODY_FIELD_NUMBER, WireFormat.WIRETYPE_LENGTH_DELIMITED);
       int size = 0;
       List<ByteBuf> allBufs = new ArrayList<>();
-      for (ArrowBuf b : bufs) {
+      for (int i = 0; i < bufs.size(); i++) {
+        final ArrowBuf b = bufs.get(i);
         // [ARROW-11066] This creates a Netty buffer whose refcnt is INDEPENDENT of the backing
         // Arrow buffer. This is susceptible to use-after-free, so we subclass CompositeByteBuf
         // below to tie the Arrow buffer refcnt to the Netty buffer refcnt
-        allBufs.add(Unpooled.wrappedBuffer(b.nioBuffer()).retain());
+        allBufs.add(
+            heapBody == null
+                ? Unpooled.wrappedBuffer(b.nioBuffer()).retain()
+                : Unpooled.wrappedBuffer(heapBody.get(i)));
         size += (int) b.readableBytes();
         // [ARROW-4213] These buffers must be aligned to an 8-byte boundary in order to be readable
         // from C++.
@@ -565,12 +629,14 @@ class ArrowMessage implements AutoCloseable {
       // large CompositeByteBuf we're creating here.
       // We never want additional memory copies so setting the limit to Integer.MAX_VALUE
       final int maxNumComponents = Integer.MAX_VALUE;
-      if (tryZeroCopyWrite || compressed) {
+      if (heapBody == null && (tryZeroCopyWrite || compressed)) {
         // A compressed body is owned by this message alone, which the writer closes once it is
         // sent, so the stream must keep it alive until gRPC has read it, as with zero-copy.
         bb = new ArrowBufRetainingCompositeByteBuf(maxNumComponents, byteBufs, bufs);
       } else {
         // Don't retain the buffers in the non-zero-copy path since we're copying them
+        // Known issue, GH-0000: gRPC does not always copy them before the writer frees them, see
+        // asInputStream(). GH-0000 will retain them here too.
         bb =
             new CompositeByteBuf(
                 UnpooledByteBufAllocator.DEFAULT, /* direct */ true, maxNumComponents, byteBufs);

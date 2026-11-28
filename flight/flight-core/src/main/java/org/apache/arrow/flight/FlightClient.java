@@ -539,7 +539,6 @@ public class FlightClient implements AutoCloseable {
 
   /** The implementation of a {@link ClientStreamListener} for writing data to a Flight server. */
   static class PutObserver extends OutboundStreamListenerImpl implements ClientStreamListener {
-    private final CompressedBodyHolder compressedBodies;
     private final BooleanSupplier isCancelled;
     private final Runnable getResult;
 
@@ -548,8 +547,8 @@ public class FlightClient implements AutoCloseable {
      *
      * @param descriptor The descriptor for the stream.
      * @param observer The write-side gRPC StreamObserver.
-     * @param compressedBodies Holds compressed bodies until gRPC no longer serializes them; the
-     *     call's read side must release it when the call ends.
+     * @param compressedBodies Holds compressed bodies until this writer is done; the call's read
+     *     side must also release it when the call ends.
      * @param isCancelled A flag to check if the call has been cancelled.
      * @param getResult A flag that blocks until the overall call completes.
      */
@@ -559,12 +558,10 @@ public class FlightClient implements AutoCloseable {
         CompressedBodyHolder compressedBodies,
         BooleanSupplier isCancelled,
         Runnable getResult) {
-      super(descriptor, observer);
-      Preconditions.checkNotNull(compressedBodies, "compressedBodies must be provided");
+      super(descriptor, observer, compressedBodies);
       Preconditions.checkNotNull(descriptor, "descriptor must be provided");
       Preconditions.checkNotNull(isCancelled, "isCancelled must be provided");
       Preconditions.checkNotNull(getResult, "getResult must be provided");
-      this.compressedBodies = compressedBodies;
       this.isCancelled = isCancelled;
       this.getResult = getResult;
       this.unloader = null;

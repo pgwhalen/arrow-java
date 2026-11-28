@@ -31,13 +31,18 @@ import org.apache.arrow.vector.ipc.message.IpcOption;
 abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
   private final FlightDescriptor descriptor; // nullable
   protected final CallStreamObserver<ArrowMessage> responseObserver;
+  protected final CompressedBodyHolder compressedBodies;
   protected volatile VectorUnloader unloader; // null until stream started
   protected IpcOption option; // null until stream started
   protected boolean tryZeroCopy = ArrowMessage.ENABLE_ZERO_COPY_WRITE;
 
   OutboundStreamListenerImpl(
-      FlightDescriptor descriptor, CallStreamObserver<ArrowMessage> responseObserver) {
+      FlightDescriptor descriptor,
+      CallStreamObserver<ArrowMessage> responseObserver,
+      CompressedBodyHolder compressedBodies) {
     Preconditions.checkNotNull(responseObserver, "responseObserver must be provided");
+    Preconditions.checkNotNull(compressedBodies, "compressedBodies must be provided");
+    this.compressedBodies = compressedBodies;
     this.descriptor = descriptor;
     this.responseObserver = responseObserver;
     this.unloader = null;
@@ -102,6 +107,9 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
     // need to clean up
     // ourselves. Normally, writing the ArrowMessage will transfer ownership of the data to
     // gRPC/Netty.
+    // Known issue, GH-0000: closing the message here assumes gRPC is done with it once onNext
+    // returns, but a client call may serialize it later or again, see ArrowMessage#asInputStream.
+    // GH-0000 will have the client keep the message's buffers until gRPC is done with it.
     try (final ArrowMessage message =
         new ArrowMessage(unloader.getRecordBatch(), metadata, tryZeroCopy, option)) {
       send(message);
@@ -117,6 +125,7 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
   }
 
   private void send(ArrowMessage message) {
+    message.setCompressedBodyHolder(compressedBodies);
     responseObserver.onNext(message);
     sent(message);
   }
@@ -141,12 +150,22 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
 
   @Override
   public void error(Throwable ex) {
-    responseObserver.onError(StatusUtils.toGrpcException(ex));
+    try {
+      responseObserver.onError(StatusUtils.toGrpcException(ex));
+    } finally {
+      // The caller may close its allocator as soon as this returns.
+      compressedBodies.writerDone();
+    }
   }
 
   @Override
   public void completed() {
-    responseObserver.onCompleted();
+    try {
+      responseObserver.onCompleted();
+    } finally {
+      // The caller may close its allocator as soon as this returns.
+      compressedBodies.writerDone();
+    }
   }
 
   @Override
