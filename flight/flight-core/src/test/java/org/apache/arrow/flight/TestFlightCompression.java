@@ -36,7 +36,6 @@ import io.grpc.stub.StreamObserver;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.CompositeByteBuf;
 import java.io.InputStream;
-import java.net.ServerSocket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -347,11 +346,11 @@ public class TestFlightCompression {
   @ParameterizedTest
   @MethodSource("options")
   public void testStartPutBeforeConnectFails(IpcOption option) throws Exception {
-    final int unusedPort;
-    try (final ServerSocket socket = new ServerSocket(0)) {
-      unusedPort = socket.getLocalPort();
-    }
-    try (final FlightClient unconnected = newClient(unusedPort);
+    // No server has this unique name, so connecting always fails, unlike to a port assumed unused.
+    final String noServer = InProcessServerBuilder.generateName();
+    try (final FlightClient unconnected =
+            FlightGrpcUtils.createFlightClient(
+                allocator, InProcessChannelBuilder.forName(noServer).build());
         final DictionaryProvider.MapDictionaryProvider provider = createProvider(allocator);
         final VectorSchemaRoot root = createRoot(allocator)) {
       final FlightClient.ClientStreamListener writer =

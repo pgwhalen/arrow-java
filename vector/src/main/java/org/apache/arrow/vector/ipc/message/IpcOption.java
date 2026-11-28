@@ -16,6 +16,7 @@
  */
 package org.apache.arrow.vector.ipc.message;
 
+import java.util.Objects;
 import java.util.Optional;
 import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.compression.CompressionUtil;
@@ -92,5 +93,38 @@ public class IpcOption {
   public IpcOption withCompression(CompressionUtil.CodecType codecType, int compressionLevel) {
     return new IpcOption(
         write_legacy_ipc_format, metadataVersion, codecType, Optional.of(compressionLevel));
+  }
+
+  @Override
+  public boolean equals(Object o) {
+    if (this == o) {
+      return true;
+    }
+    if (o == null || getClass() != o.getClass()) {
+      return false;
+    }
+    final IpcOption that = (IpcOption) o;
+    return write_legacy_ipc_format == that.write_legacy_ipc_format
+        && metadataVersion == that.metadataVersion
+        && codecType == that.codecType
+        && compressionLevel.equals(that.compressionLevel);
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(write_legacy_ipc_format, metadataVersion, codecType, compressionLevel);
+  }
+
+  @Override
+  public String toString() {
+    return "IpcOption{legacyFormat="
+        + write_legacy_ipc_format
+        + ", metadataVersion="
+        + metadataVersion
+        + ", codec="
+        + codecType
+        + ", level="
+        + compressionLevel.map(String::valueOf).orElse("default")
+        + "}";
   }
 }

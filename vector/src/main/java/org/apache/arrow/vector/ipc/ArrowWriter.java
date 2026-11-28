@@ -144,10 +144,11 @@ public abstract class ArrowWriter implements AutoCloseable {
    * the option is the single source of truth.
    *
    * <ul>
-   *   <li>If the option does not request compression, the explicit codec applies.
-   *   <li>Otherwise the explicit codec must be the option's.
-   *   <li>The explicit level applies if present, else the option's; two different levels conflict.
-   *       The level is passed to the factory as is, as these constructors did before {@link
+   *   <li>If the option does not request compression, the explicit codec and level apply, and any
+   *       level of the option is ignored: it was not meant for the explicit codec.
+   *   <li>Otherwise the explicit codec must be the option's. The explicit level applies if present,
+   *       else the option's; two different levels conflict.
+   *   <li>The level is passed to the factory as is, as these constructors did before {@link
    *       IpcOption} carried compression.
    * </ul>
    */
@@ -163,14 +164,16 @@ public abstract class ArrowWriter implements AutoCloseable {
           "IpcOption requests compression with codec "
               + option.codecType
               + " and level "
-              + option.compressionLevel
+              + option.compressionLevel.map(String::valueOf).orElse("default")
               + ", which conflicts with the explicitly passed codec "
               + codecType
               + " and level "
-              + compressionLevel);
+              + compressionLevel.map(String::valueOf).orElse("default"));
     }
     final Optional<Integer> level =
-        compressionLevel.isPresent() ? compressionLevel : option.compressionLevel;
+        compressionLevel.isPresent() || !optionCompresses
+            ? compressionLevel
+            : option.compressionLevel;
     return level.isPresent()
         ? option.withCompression(codecType, level.get())
         : option.withCompression(codecType);

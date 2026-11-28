@@ -18,6 +18,7 @@ package org.apache.arrow.vector.ipc.message;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.Optional;
@@ -90,6 +91,30 @@ public class TestIpcOption {
       assertEquals(codecType, option.codecType);
       assertEquals(Optional.of(3), option.compressionLevel);
     }
+  }
+
+  @Test
+  public void testEqualsAndHashCode() {
+    final IpcOption zstd3 = IpcOption.DEFAULT.withCompression(CodecType.ZSTD, 3);
+    assertEquals(IpcOption.DEFAULT, new IpcOption());
+    assertEquals(zstd3, new IpcOption().withCompression(CodecType.ZSTD, 3));
+    assertEquals(zstd3.hashCode(), new IpcOption().withCompression(CodecType.ZSTD, 3).hashCode());
+    assertNotEquals(IpcOption.DEFAULT, zstd3);
+    assertNotEquals(zstd3, IpcOption.DEFAULT.withCompression(CodecType.ZSTD));
+    assertNotEquals(zstd3, IpcOption.DEFAULT.withCompression(CodecType.ZSTD, 4));
+    assertNotEquals(zstd3, IpcOption.DEFAULT.withCompression(CodecType.LZ4_FRAME, 3));
+    assertNotEquals(IpcOption.DEFAULT, new IpcOption(true, MetadataVersion.V5));
+    assertNotEquals(IpcOption.DEFAULT, new IpcOption(false, MetadataVersion.V4));
+  }
+
+  @Test
+  public void testToString() {
+    assertEquals(
+        "IpcOption{legacyFormat=false, metadataVersion=V5, codec=NO_COMPRESSION, level=default}",
+        IpcOption.DEFAULT.toString());
+    assertEquals(
+        "IpcOption{legacyFormat=true, metadataVersion=V4, codec=ZSTD, level=3}",
+        new IpcOption(true, MetadataVersion.V4).withCompression(CodecType.ZSTD, 3).toString());
   }
 
   @Test

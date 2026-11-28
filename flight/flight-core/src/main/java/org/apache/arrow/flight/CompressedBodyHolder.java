@@ -48,6 +48,11 @@ import org.apache.arrow.memory.ArrowBuf;
  *       is sent.
  * </ul>
  *
+ * <p>So while a client is writing, each compressed dictionary is in memory twice: as the writer's
+ * vector, and as the compressed body held here. It is kept even after it has been sent, since gRPC
+ * may serialize the message again to retry the call, and does not say when it no longer will. If it
+ * were released, a retry would fail worse than an uncompressed one (see GH-0000 below).
+ *
  * <p><b>Once the writer is done, or the call has ended</b>, all those references are released at
  * once, rather than whenever gRPC gets to it, because:
  *

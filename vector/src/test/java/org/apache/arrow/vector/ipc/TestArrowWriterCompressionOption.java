@@ -18,6 +18,7 @@ package org.apache.arrow.vector.ipc;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -37,14 +38,19 @@ import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.VectorUnloader;
 import org.apache.arrow.vector.compression.AbstractCompressionCodec;
 import org.apache.arrow.vector.compression.CompressionCodec;
 import org.apache.arrow.vector.compression.CompressionUtil;
 import org.apache.arrow.vector.compression.CompressionUtil.CodecType;
 import org.apache.arrow.vector.compression.NoCompressionCodec;
+import org.apache.arrow.vector.ipc.message.ArrowBlock;
+import org.apache.arrow.vector.ipc.message.ArrowFooter;
+import org.apache.arrow.vector.ipc.message.ArrowRecordBatch;
 import org.apache.arrow.vector.ipc.message.IpcOption;
 import org.apache.arrow.vector.ipc.message.MessageChannelReader;
 import org.apache.arrow.vector.ipc.message.MessageResult;
+import org.apache.arrow.vector.ipc.message.MessageSerializer;
 import org.apache.arrow.vector.types.MetadataVersion;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.arrow.vector.util.ByteArrayReadableSeekableByteChannel;
@@ -145,8 +151,44 @@ public class TestArrowWriterCompressionOption extends BaseFileTest {
     return result;
   }
 
+  /**
+   * What {@link #write} must produce for an uncompressed stream or file, built message by message
+   * without {@link ArrowWriter} or anything else that looks at an option's codec.
+   */
+  private byte[] expectedUncompressed(IpcOption option, boolean file) throws IOException {
+    IpcOption plain = new IpcOption(option.write_legacy_ipc_format, option.metadataVersion);
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    try (VectorSchemaRoot root = createRoot();
+        WriteChannel out = new WriteChannel(Channels.newChannel(bytes))) {
+      if (file) {
+        ArrowMagic.writeMagic(out, true);
+      }
+      MessageSerializer.serialize(out, root.getSchema(), plain);
+      List<ArrowBlock> blocks = new ArrayList<>();
+      for (int i = 0; i < 2; i++) {
+        try (ArrowRecordBatch batch = new VectorUnloader(root).getRecordBatch()) {
+          blocks.add(MessageSerializer.serialize(out, batch, plain));
+        }
+      }
+      if (!plain.write_legacy_ipc_format) {
+        out.writeIntLittleEndian(MessageSerializer.IPC_CONTINUATION_TOKEN);
+      }
+      out.writeIntLittleEndian(0);
+      if (file) {
+        long footerStart = out.getCurrentPosition();
+        out.write(
+            new ArrowFooter(
+                root.getSchema(), Collections.emptyList(), blocks, null, plain.metadataVersion),
+            false);
+        out.writeIntLittleEndian((int) (out.getCurrentPosition() - footerStart));
+        ArrowMagic.writeMagic(out, false);
+      }
+    }
+    return bytes.toByteArray();
+  }
+
   @Test
-  public void testUncompressedOptionsAreByteIdenticalToExplicitNoCompression() throws IOException {
+  public void testUncompressedOutputIsUnchanged() throws IOException {
     List<IpcOption> options =
         List.of(
             IpcOption.DEFAULT,
@@ -170,7 +212,9 @@ public class TestArrowWriterCompressionOption extends BaseFileTest {
                       NoCompressionCodec.Factory.INSTANCE,
                       CodecType.NO_COMPRESSION,
                       Optional.empty()));
-      assertArrayEquals(streamExplicit, streamOptionOnly);
+      byte[] streamExpected = expectedUncompressed(option, /*file*/ false);
+      assertArrayEquals(streamExpected, streamOptionOnly);
+      assertArrayEquals(streamExpected, streamExplicit);
 
       byte[] fileOptionOnly =
           write((root, out) -> new ArrowFileWriter(root, null, Channels.newChannel(out), option));
@@ -186,7 +230,9 @@ public class TestArrowWriterCompressionOption extends BaseFileTest {
                       NoCompressionCodec.Factory.INSTANCE,
                       CodecType.NO_COMPRESSION,
                       Optional.empty()));
-      assertArrayEquals(fileExplicit, fileOptionOnly);
+      byte[] fileExpected = expectedUncompressed(option, /*file*/ true);
+      assertArrayEquals(fileExpected, fileOptionOnly);
+      assertArrayEquals(fileExpected, fileExplicit);
     }
 
     // The constructors without an option are the same as DEFAULT.
@@ -237,6 +283,7 @@ public class TestArrowWriterCompressionOption extends BaseFileTest {
                       IDENTITY_FACTORY,
                       CodecType.LZ4_FRAME));
       assertTrue(e.getMessage().contains("conflicts"), e.getMessage());
+      assertFalse(e.getMessage().contains("Optional"), e.getMessage());
       assertThrows(
           IllegalArgumentException.class,
           () ->
@@ -331,6 +378,49 @@ public class TestArrowWriterCompressionOption extends BaseFileTest {
           .close();
     }
     assertEquals(Arrays.asList(3, 5, null), levels);
+  }
+
+  /** The level of an option that does not compress does not apply to the explicit codec. */
+  @Test
+  public void testLevelOfUncompressedOptionIsIgnored() {
+    IpcOption uncompressed19 = IpcOption.DEFAULT.withCompression(CodecType.NO_COMPRESSION, 19);
+    List<Integer> levels = new ArrayList<>();
+    CompressionCodec.Factory recordingFactory =
+        new CompressionCodec.Factory() {
+          @Override
+          public CompressionCodec createCodec(CodecType codecType) {
+            levels.add(null);
+            return IDENTITY_FACTORY.createCodec(codecType);
+          }
+
+          @Override
+          public CompressionCodec createCodec(CodecType codecType, int compressionLevel) {
+            levels.add(compressionLevel);
+            return IDENTITY_FACTORY.createCodec(codecType, compressionLevel);
+          }
+        };
+    try (VectorSchemaRoot root = createRoot()) {
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      new ArrowStreamWriter(
+              root,
+              null,
+              Channels.newChannel(out),
+              uncompressed19,
+              recordingFactory,
+              CodecType.ZSTD)
+          .close();
+      new ArrowFileWriter(
+              root,
+              null,
+              Channels.newChannel(out),
+              null,
+              uncompressed19,
+              recordingFactory,
+              CodecType.ZSTD,
+              Optional.of(5))
+          .close();
+    }
+    assertEquals(Arrays.asList(null, 5), levels);
   }
 
   /**

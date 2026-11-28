@@ -182,6 +182,10 @@ classpath of writers and readers. ``FlightStream`` decompresses automatically,
 so compressed data can be read from any Flight implementation, including C++
 and Python.
 
+A client writing compressed data keeps the compressed form of each dictionary in
+memory, in addition to the dictionary vector, until it calls ``completed`` or
+``error`` or the call ends.
+
 Enabling TLS
 ============
 
