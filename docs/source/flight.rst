@@ -165,6 +165,27 @@ and if so, break out of any processing the server is currently doing.
                 });
     }
 
+Compression
+===========
+
+Record batch and dictionary batch bodies can be compressed with ZSTD or
+LZ4_FRAME by passing an ``IpcOption`` to ``start``. This is equivalent to PyArrow's
+``pa.ipc.IpcWriteOptions(compression="zstd")``.
+
+.. code-block:: Java
+
+    listener.start(root, dictionaries,
+        IpcOption.DEFAULT.withCompression(CompressionUtil.CodecType.ZSTD));
+
+Codecs are provided by the ``arrow-compression`` module, which must be on the
+classpath of writers and readers. ``FlightStream`` decompresses automatically,
+so compressed data can be read from any Flight implementation, including C++
+and Python.
+
+A client writing compressed data keeps the compressed form of each dictionary in
+memory, in addition to the dictionary vector, until it calls ``completed`` or
+``error`` or the call ends.
+
 Enabling TLS
 ============
 
