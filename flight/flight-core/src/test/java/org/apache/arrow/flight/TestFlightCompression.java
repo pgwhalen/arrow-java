@@ -138,10 +138,14 @@ public class TestFlightCompression {
   }
 
   /**
-   * The compressing options. Tests that read a stream after the writer freed an uncompressed body
-   * (without zero-copy) use only these: that is an existing bug, unrelated to compression. Such a
-   * stream holds no reference to its body, so it returns whatever the writer has since put there.
-   * GH-0000 will make every stream retain its body; these tests can then use {@link #options()}.
+   * The compressing options.
+   *
+   * <p>Tests that read a stream after the writer has refilled its root write with zero-copy: only a
+   * zero-copy stream holds references to its body, compressed or not. Any other stream refers to
+   * the root's buffers, compressed or not, so it reads (or compresses) whatever the writer has
+   * since put there, or fails if they have been freed: an existing bug, GH-0000, that compression
+   * has the same shape of. GH-0000 will make every stream retain its body; these tests can then
+   * drop zero-copy.
    */
   static Stream<IpcOption> compressedOptions() {
     return options().filter(option -> option.codecType != CodecType.NO_COMPRESSION);
@@ -196,12 +200,15 @@ public class TestFlightCompression {
 
   /**
    * The in-process transport hands the serialized message to the reader without copying it, so it
-   * is read after the writer has closed the message (see {@link #compressedOptions()}).
+   * is read after the writer has closed the message: a compressed body is compressed as it is read.
+   * The producer keeps its root and dictionaries until the client has read the stream, as a stream
+   * holds no references to them (see {@link #compressedOptions()}).
    */
   @ParameterizedTest
-  @MethodSource("compressedOptions")
+  @MethodSource("options")
   public void testInProcess(IpcOption option) throws Exception {
     producer.option = option;
+    producer.readByClient = new CountDownLatch(1);
     final String name = InProcessServerBuilder.generateName();
     final ExecutorService executor = Executors.newCachedThreadPool();
     final Server inProcessServer =
@@ -216,6 +223,8 @@ public class TestFlightCompression {
             allocator, InProcessChannelBuilder.forName(name).build())) {
       try (final FlightStream stream = inProcessClient.getStream(new Ticket(COMMAND))) {
         verifyStream(stream);
+      } finally {
+        producer.readByClient.countDown();
       }
       putStream(inProcessClient, option, /* zeroCopy */ false);
     } finally {
@@ -229,23 +238,14 @@ public class TestFlightCompression {
         .flatMap(option -> Stream.of(Arguments.of(option, false), Arguments.of(option, true)));
   }
 
-  /** Every combination except an uncompressed body without zero-copy (see compressedOptions()). */
-  static Stream<Arguments> optionsAndZeroCopyRetainingBody() {
-    return optionsAndZeroCopy()
-        .filter(
-            args ->
-                ((IpcOption) args.get()[0]).codecType != CodecType.NO_COMPRESSION
-                    || (Boolean) args.get()[1]);
-  }
-
   /**
    * gRPC may read a serialized message after the writer has closed it and moved on, e.g. on the
-   * in-process transport. A compressed body is owned by the message alone, so the stream must keep
-   * it alive, as it does for zero-copy writes.
+   * in-process transport. A zero-copy stream keeps the body alive, and a compressed one compresses
+   * it as it is read. (Other streams don't: see {@link #compressedOptions()}.)
    */
   @ParameterizedTest
-  @MethodSource("optionsAndZeroCopyRetainingBody")
-  public void testStreamOutlivesMessage(IpcOption option, boolean zeroCopy) throws Exception {
+  @MethodSource("options")
+  public void testStreamOutlivesMessage(IpcOption option) throws Exception {
     final MethodDescriptor.Marshaller<ArrowMessage> marshaller =
         ArrowMessage.createMarshaller(allocator);
     final InputStream stream;
@@ -253,7 +253,7 @@ public class TestFlightCompression {
       final ArrowBuf appMetadata = allocator.buffer(Long.BYTES);
       appMetadata.writeLong(42);
       try (final ArrowMessage message =
-          new ArrowMessage(recordBatch(root, option), appMetadata, zeroCopy, option)) {
+          flightMessage(root, appMetadata, /* zeroCopy */ true, option)) {
         stream = marshaller.stream(message);
       }
       // As a writer would before refilling it.
@@ -280,14 +280,12 @@ public class TestFlightCompression {
     final MethodDescriptor.Marshaller<ArrowMessage> marshaller =
         ArrowMessage.createMarshaller(allocator);
     final MessageQueueingObserver observer = new MessageQueueingObserver();
-    final CompressedBodyHolder compressedBodies = new CompressedBodyHolder();
     try (final DictionaryProvider.MapDictionaryProvider provider = createProvider(allocator);
         final VectorSchemaRoot root = createRoot(allocator)) {
       final FlightClient.PutObserver writer =
           new FlightClient.PutObserver(
               FlightDescriptor.command(COMMAND),
               observer,
-              compressedBodies,
               /* isCancelled */ () -> false,
               /* getResult */ () -> {});
       // Not yet connected: the call queues messages.
@@ -308,7 +306,6 @@ public class TestFlightCompression {
       verifySerialized(marshaller, sent.get(3));
 
       writer.completed();
-      compressedBodies.callEnded();
     }
     // tearDown fails the test if the call's end did not release the compressed bodies.
   }
@@ -321,27 +318,24 @@ public class TestFlightCompression {
   @MethodSource("options")
   public void testStartDoesNotWait(IpcOption option) throws Exception {
     final MessageQueueingObserver observer = new MessageQueueingObserver();
-    final CompressedBodyHolder compressedBodies = new CompressedBodyHolder();
     try (final DictionaryProvider.MapDictionaryProvider provider = createProvider(allocator);
         final VectorSchemaRoot root = createRoot(allocator)) {
       final FlightClient.PutObserver writer =
           new FlightClient.PutObserver(
               FlightDescriptor.command(COMMAND),
               observer,
-              compressedBodies,
               /* isCancelled */ () -> false,
               /* getResult */ () -> {});
       assertTimeoutPreemptively(Duration.ofSeconds(30), () -> writer.start(root, provider, option));
       // The schema and dictionary are queued for when the call connects.
       assertEquals(2, observer.messages.size());
-      compressedBodies.callEnded();
     }
   }
 
   /**
    * Goal: start() does not wait for the call, end to end. The call fails before it ever connects;
-   * startPut() returns, the failure is reported by getResult(), and the compressed dictionary held
-   * for the queued message is released (checked by tearDown).
+   * startPut() returns, the failure is reported by getResult(), and nothing is left allocated
+   * (checked by tearDown).
    */
   @ParameterizedTest
   @MethodSource("options")
@@ -384,8 +378,14 @@ public class TestFlightCompression {
     THEN_COMPLETES_BEFORE_CLIENT_CANCELS
   }
 
+  /**
+   * Without zero-copy, whether compressed or not: a zero-copy stream holds references to the
+   * writer's buffers, so if gRPC drops it without closing it, they are never released, compressed
+   * or not. That is a known issue of zero-copy writes (GH-0000).
+   */
   static Stream<Arguments> optionsForUnreadDoGet() {
-    return compressedOptionsAndZeroCopy()
+    return options()
+        .map(option -> Arguments.of(option, false))
         .flatMap(
             args ->
                 Arrays.stream(ProducerWrites.values())
@@ -393,7 +393,8 @@ public class TestFlightCompression {
   }
 
   /**
-   * Goal: a compressed batch that gRPC silently drops does not leak (server side).
+   * Goal: a batch that gRPC silently drops does not leak (server side). A compressed body is only
+   * compressed once gRPC reads the stream, so it is never allocated.
    *
    * <p>Once an in-process call is cancelled, the transport discards what the server writes without
    * closing the serialized stream, which is what normally releases the compressed body. It also
@@ -477,8 +478,10 @@ public class TestFlightCompression {
     assertNoneAllocated(writerAllocator);
   }
 
+  /** As {@link #optionsForUnreadDoGet()}. */
   static Stream<Arguments> optionsForFailedDoPut() {
-    return compressedOptionsAndZeroCopy()
+    return options()
+        .map(option -> Arguments.of(option, false))
         .flatMap(
             args ->
                 Stream.of(false, true)
@@ -486,7 +489,7 @@ public class TestFlightCompression {
   }
 
   /**
-   * Goal: a compressed batch that gRPC silently drops does not leak (client side).
+   * Goal: a batch that gRPC silently drops does not leak (client side).
    *
    * <p>As {@link #testInProcessDoGetUnreadBatches}, for a DoPut that the server has failed. The
    * client writes either before or after gRPC tells it that the call has ended.
@@ -628,55 +631,6 @@ public class TestFlightCompression {
     }
   }
 
-  /**
-   * Goal: freeing the writer's memory once it has ended its side of the call loses no data.
-   *
-   * <p>As {@link #testCloseAllocatorBeforeCallEnds}, for a call that has not yet serialized the
-   * messages it was given, e.g. as it is still connecting: the compressed dictionary and latest
-   * batch can still be serialized after the writer's allocator is closed.
-   */
-  @ParameterizedTest
-  @MethodSource("compressedOptions")
-  public void testQueuedMessagesOutliveAllocator(IpcOption option) throws Exception {
-    final MethodDescriptor.Marshaller<ArrowMessage> marshaller =
-        ArrowMessage.createMarshaller(allocator);
-    for (final ClientEnd end : ClientEnd.values()) {
-      final MessageQueueingObserver observer = new MessageQueueingObserver();
-      final CompressedBodyHolder compressedBodies = new CompressedBodyHolder();
-      observer.ready = true;
-      try (final BufferAllocator writerAllocator =
-              allocator.newChildAllocator("writer", 0, 1L << 30);
-          final DictionaryProvider.MapDictionaryProvider provider =
-              createProvider(writerAllocator);
-          final VectorSchemaRoot root = createRoot(writerAllocator)) {
-        final FlightClient.PutObserver writer =
-            new FlightClient.PutObserver(
-                FlightDescriptor.command(COMMAND),
-                observer,
-                compressedBodies,
-                /* isCancelled */ () -> false,
-                /* getResult */ () -> {});
-        writer.start(root, provider, option);
-        writer.putNext();
-        if (end == ClientEnd.COMPLETED) {
-          writer.completed();
-        } else {
-          writer.error(new IllegalStateException("The client failed"));
-        }
-      }
-      assertEquals(3, observer.messages.size());
-      for (ArrowMessage message : observer.messages) {
-        verifySerialized(marshaller, message);
-      }
-      compressedBodies.callEnded();
-    }
-  }
-
-  static Stream<Arguments> compressedOptionsAndZeroCopy() {
-    return compressedOptions()
-        .flatMap(option -> Stream.of(Arguments.of(option, false), Arguments.of(option, true)));
-  }
-
   private static void await(CountDownLatch latch) {
     try {
       assertTrue(latch.await(30, TimeUnit.SECONDS));
@@ -697,7 +651,7 @@ public class TestFlightCompression {
 
   /** Check that a writer's memory has all been released, and close its allocator. */
   private static void assertNoneAllocated(BufferAllocator writerAllocator) {
-    assertEquals(0, writerAllocator.getAllocatedMemory(), "Compressed buffers leaked");
+    assertEquals(0, writerAllocator.getAllocatedMemory(), "Buffers leaked");
     writerAllocator.close();
   }
 
@@ -734,33 +688,55 @@ public class TestFlightCompression {
   }
 
   /**
-   * Goal: no additional copy. Serializing a message wraps its body buffers, compressed or not, in
-   * the stream handed to gRPC instead of copying them, with or without zero-copy writes (without,
-   * gRPC copies the stream into its own buffers as it always has).
+   * Goal: no additional copy. Serializing a message wraps its body buffers in the stream handed to
+   * gRPC instead of copying them, with or without zero-copy writes (without, gRPC copies the stream
+   * into its own buffers as it always has). A compressed body is compressed when gRPC first reads
+   * the stream, into memory from Flight's own allocator, which is wrapped in turn and freed when
+   * gRPC closes the stream.
    */
   @ParameterizedTest
   @MethodSource("optionsAndZeroCopy")
   public void testSerializeDoesNotCopyBody(IpcOption option, boolean zeroCopy) throws Exception {
-    final MethodDescriptor.Marshaller<ArrowMessage> marshaller =
-        ArrowMessage.createMarshaller(allocator);
-    try (final VectorSchemaRoot root = createRoot(allocator)) {
-      // The body: the compressed buffers, or the vectors' own buffers.
-      final ArrowRecordBatch batch = recordBatch(root, option);
+    try (final BufferAllocator flightAllocator =
+            allocator.newChildAllocator("flight", 0, Long.MAX_VALUE);
+        final BufferAllocator writerAllocator =
+            allocator.newChildAllocator("writer", 0, Long.MAX_VALUE);
+        final VectorSchemaRoot root = createRoot(writerAllocator)) {
+      final MethodDescriptor.Marshaller<ArrowMessage> marshaller =
+          ArrowMessage.createMarshaller(flightAllocator);
+      // The body as the writer has it: the vectors' own buffers.
+      final ArrowRecordBatch batch = DictionaryUtils.newUnloader(root).getRecordBatch();
       final List<ArrowBuf> body = batch.getBuffers();
       try (final ArrowMessage message =
-          new ArrowMessage(batch, /* appMetadata */ null, zeroCopy, option)) {
-        // As a writer does when sending it.
-        message.setCompressedBodyHolder(new CompressedBodyHolder());
-        final long allocated = allocator.getAllocatedMemory();
+          new ArrowMessage(
+              batch, /* appMetadata */
+              null,
+              zeroCopy,
+              option,
+              CompressionUtil.createCodec(option))) {
+        final long allocated = writerAllocator.getAllocatedMemory();
         try (final InputStream stream = marshaller.stream(message)) {
-          assertEquals(allocated, allocator.getAllocatedMemory());
-          final List<Long> streamed = componentAddresses(stream);
-          for (ArrowBuf buf : body) {
-            if (buf.readableBytes() > 0) {
-              assertTrue(streamed.contains(buf.memoryAddress()), "Body buffer was copied");
+          // Making the stream allocates nothing, whether or not the body is compressed.
+          assertEquals(allocated, writerAllocator.getAllocatedMemory());
+          assertEquals(0, flightAllocator.getAllocatedMemory());
+          if (option.codecType == CodecType.NO_COMPRESSION) {
+            final List<Long> streamed = componentAddresses(stream);
+            for (ArrowBuf buf : body) {
+              if (buf.readableBytes() > 0) {
+                assertTrue(streamed.contains(buf.memoryAddress()), "Body buffer was copied");
+              }
             }
+          } else {
+            // As gRPC reads it: the body is compressed now, with Flight's allocator.
+            assertTrue(stream.available() > 0);
+            assertEquals(allocated, writerAllocator.getAllocatedMemory());
+            assertTrue(flightAllocator.getAllocatedMemory() > 0);
+            // Each compressed buffer is wrapped; the header and padding are on the heap.
+            assertEquals(body.size(), componentAddresses(stream).size(), "Body buffer was copied");
           }
         }
+        // Closing the stream, as gRPC does once it has sent it, frees the compressed body.
+        assertEquals(0, flightAllocator.getAllocatedMemory());
       }
     }
   }
@@ -779,10 +755,10 @@ public class TestFlightCompression {
 
   /** The memory addresses of the buffers making up a serialized message. */
   private static List<Long> componentAddresses(InputStream stream) throws Exception {
-    if (stream.getClass().getEnclosingClass() == CompressedBodyHolder.class) {
-      final java.lang.reflect.Field delegate = stream.getClass().getDeclaredField("delegate");
-      delegate.setAccessible(true);
-      return componentAddresses((InputStream) delegate.get(stream));
+    if (stream.getClass().getSimpleName().equals("CompressingStream")) {
+      final java.lang.reflect.Field serialized = stream.getClass().getDeclaredField("serialized");
+      serialized.setAccessible(true);
+      return componentAddresses((InputStream) serialized.get(stream));
     }
     final java.lang.reflect.Field field = stream.getClass().getDeclaredField("buf");
     field.setAccessible(true);
@@ -836,6 +812,17 @@ public class TestFlightCompression {
 
     @Override
     public void setMessageCompression(boolean enable) {}
+  }
+
+  /** A record batch message as Flight's writers make it: compressed as it is serialized. */
+  private static ArrowMessage flightMessage(
+      VectorSchemaRoot root, ArrowBuf appMetadata, boolean zeroCopy, IpcOption option) {
+    return new ArrowMessage(
+        DictionaryUtils.newUnloader(root).getRecordBatch(),
+        appMetadata,
+        zeroCopy,
+        option,
+        CompressionUtil.createCodec(option));
   }
 
   private static ArrowRecordBatch recordBatch(VectorSchemaRoot root, IpcOption option) {
@@ -1074,6 +1061,8 @@ public class TestFlightCompression {
     volatile IpcOption option = IpcOption.DEFAULT;
     volatile boolean zeroCopy = false;
     volatile int verifiedPutBatches = 0;
+    // If set, DoGet keeps its data until the client has read it.
+    volatile CountDownLatch readByClient = null;
 
     Producer(BufferAllocator allocator) {
       this.allocator = allocator;
@@ -1085,6 +1074,10 @@ public class TestFlightCompression {
           final VectorSchemaRoot root = createRoot(allocator)) {
         listener.setUseZeroCopy(zeroCopy);
         writeStream(listener, root, provider, option);
+        final CountDownLatch read = readByClient;
+        if (read != null) {
+          await(read);
+        }
       }
     }
 

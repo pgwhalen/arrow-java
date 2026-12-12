@@ -182,9 +182,44 @@ classpath of writers and readers. ``FlightStream`` decompresses automatically,
 so compressed data can be read from any Flight implementation, including C++
 and Python.
 
-A client writing compressed data keeps the compressed form of each dictionary in
-memory, in addition to the dictionary vector, until it calls ``completed`` or
-``error`` or the call ends.
+Flight compresses each batch as gRPC sends it, into memory from the Flight
+client's or server's own allocator, and frees it as soon as gRPC has sent it.
+So compressing needs no memory from the writer's allocator, and holds on to
+nothing once the writer is done.
+
+Sending record batches as they are
+----------------------------------
+
+An application that already has its data as ``ArrowRecordBatch`` objects, for
+example batches compressed once and cached, or read from an IPC file, can send
+them without loading them into a ``VectorSchemaRoot``, which would decompress
+and compress them again. Start the stream with a ``Schema`` instead of a root,
+then pass each batch to ``putNext``:
+
+.. code-block:: Java
+
+    // Compress once, e.g. when the data is cached.
+    VectorUnloader unloader = new VectorUnloader(root, /*includeNullCount*/ true,
+        CompressionUtil.createCodec(IpcOption.DEFAULT.withCompression(CodecType.ZSTD)),
+        /*alignBuffers*/ true);
+    ArrowRecordBatch batch = unloader.getRecordBatch();
+
+    // Serve it to any number of calls.
+    listener.start(root.getSchema(), dictionaries, IpcOption.DEFAULT);
+    listener.putNext(batch, /*metadata*/ null);
+    listener.completed();
+
+Each batch is sent exactly as it is. If it is compressed, it is sent with its
+own codec, whatever codec the stream was started with (which applies to the
+dictionaries): in Arrow IPC, each record batch says how its body is compressed.
+The batch must match the stream's schema, with dictionary-encoded fields holding
+their indices; ``putNext`` checks its field nodes and buffers against the schema,
+but not its data.
+
+Flight treats the batch as it treats a root's contents: the application keeps
+ownership, and may close the batch, or send it again on another call, once
+``putNext`` returns. A stream started with a root may also send batches this
+way, between calls to ``putNext()``.
 
 Enabling TLS
 ============

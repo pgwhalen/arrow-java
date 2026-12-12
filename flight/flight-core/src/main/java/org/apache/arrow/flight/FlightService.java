@@ -155,7 +155,7 @@ class FlightService extends FlightServiceImplBase {
 
     public GetListener(
         ServerCallStreamObserver<ArrowMessage> responseObserver, Consumer<Throwable> errorHandler) {
-      super(null, responseObserver, new CompressedBodyHolder());
+      super(null, responseObserver);
       this.errorHandler = errorHandler;
       this.completed = false;
       this.serverCallResponseObserver = responseObserver;
@@ -166,13 +166,8 @@ class FlightService extends FlightServiceImplBase {
 
     private void onCancel() {
       logger.debug("Stream cancelled by client.");
-      try {
-        // gRPC may have dropped what was written since the client cancelled, without closing it.
-        compressedBodies.callEnded();
-      } finally {
-        if (onCancelHandler != null) {
-          onCancelHandler.run();
-        }
+      if (onCancelHandler != null) {
+        onCancelHandler.run();
       }
     }
 

@@ -25,24 +25,27 @@ import org.apache.arrow.vector.VectorUnloader;
 import org.apache.arrow.vector.compression.CompressionCodec;
 import org.apache.arrow.vector.compression.CompressionUtil;
 import org.apache.arrow.vector.dictionary.DictionaryProvider;
+import org.apache.arrow.vector.dictionary.DictionaryProvider.MapDictionaryProvider;
+import org.apache.arrow.vector.ipc.message.ArrowRecordBatch;
 import org.apache.arrow.vector.ipc.message.IpcOption;
+import org.apache.arrow.vector.types.pojo.Schema;
 
 /** A base class for writing Arrow data to a Flight stream. */
 abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
   private final FlightDescriptor descriptor; // nullable
   protected final CallStreamObserver<ArrowMessage> responseObserver;
-  protected final CompressedBodyHolder compressedBodies;
-  protected volatile VectorUnloader unloader; // null until stream started
+  protected volatile VectorUnloader unloader; // null until started with a root
   protected IpcOption option; // null until stream started
+  // Compresses the root's record batches as they are serialized; null until stream started.
+  private CompressionCodec codec;
+  // The schema as sent, in which dictionary-encoded fields have their value type; null until
+  // started. Record batches supplied by the application are checked against it.
+  private volatile Schema messageSchema;
   protected boolean tryZeroCopy = ArrowMessage.ENABLE_ZERO_COPY_WRITE;
 
   OutboundStreamListenerImpl(
-      FlightDescriptor descriptor,
-      CallStreamObserver<ArrowMessage> responseObserver,
-      CompressedBodyHolder compressedBodies) {
+      FlightDescriptor descriptor, CallStreamObserver<ArrowMessage> responseObserver) {
     Preconditions.checkNotNull(responseObserver, "responseObserver must be provided");
-    Preconditions.checkNotNull(compressedBodies, "compressedBodies must be provided");
-    this.compressedBodies = compressedBodies;
     this.descriptor = descriptor;
     this.responseObserver = responseObserver;
     this.unloader = null;
@@ -60,11 +63,31 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
 
   @Override
   public void start(VectorSchemaRoot root, DictionaryProvider dictionaries, IpcOption option) {
+    Preconditions.checkNotNull(root, "root must be provided");
+    start(root.getSchema(), root, dictionaries, option);
+  }
+
+  @Override
+  public void start(Schema schema, DictionaryProvider dictionaries, IpcOption option) {
+    Preconditions.checkNotNull(schema, "schema must be provided");
+    start(
+        schema,
+        /* root */ null,
+        dictionaries == null ? new MapDictionaryProvider() : dictionaries,
+        option);
+  }
+
+  private void start(
+      Schema schema, VectorSchemaRoot root, DictionaryProvider dictionaries, IpcOption option) {
     this.option = option;
+    // Throws if the codec is unavailable, e.g. arrow-compression is not on the classpath, before
+    // anything is sent.
     final CompressionCodec codec = CompressionUtil.createCodec(option);
+    final Schema sent;
     try {
-      DictionaryUtils.generateSchemaMessages(
-          root.getSchema(), descriptor, dictionaries, option, codec, this::send);
+      sent =
+          DictionaryUtils.generateSchemaMessages(
+              schema, descriptor, dictionaries, option, codec, responseObserver::onNext);
     } catch (RuntimeException e) {
       // Propagate runtime exceptions, like those raised when trying to write unions with V4
       // metadata
@@ -75,9 +98,11 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
       // the exception
       throw new RuntimeException("Could not generate and send all schema messages", e);
     }
-    // We include the null count and align buffers to be compatible with Flight/C++
-    unloader =
-        new VectorUnloader(root, /* includeNullCount */ true, codec, /* alignBuffers */ true);
+    this.codec = codec;
+    if (root != null) {
+      unloader = DictionaryUtils.newUnloader(root);
+    }
+    messageSchema = sent;
   }
 
   @Override
@@ -96,7 +121,11 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
   public void putNext(ArrowBuf metadata) {
     if (unloader == null) {
       throw CallStatus.INTERNAL
-          .withDescription("Stream was not started, call start()")
+          .withDescription(
+              messageSchema == null
+                  ? "Stream was not started, call start()"
+                  : "Stream was started without a VectorSchemaRoot, so there is nothing to send:"
+                      + " send ArrowRecordBatches with putNext(ArrowRecordBatch, ArrowBuf)")
           .toRuntimeException();
     }
 
@@ -107,12 +136,9 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
     // need to clean up
     // ourselves. Normally, writing the ArrowMessage will transfer ownership of the data to
     // gRPC/Netty.
-    // Known issue, GH-0000: closing the message here assumes gRPC is done with it once onNext
-    // returns, but a client call may serialize it later or again, see ArrowMessage#asInputStream.
-    // GH-0000 will have the client keep the message's buffers until gRPC is done with it.
     try (final ArrowMessage message =
-        new ArrowMessage(unloader.getRecordBatch(), metadata, tryZeroCopy, option)) {
-      send(message);
+        new ArrowMessage(unloader.getRecordBatch(), metadata, tryZeroCopy, option, codec)) {
+      responseObserver.onNext(message);
     } catch (Exception e) {
       // This exception comes from ArrowMessage#close, not responseObserver#onNext.
       // Generally this should not happen - ArrowMessage's implementation only closes non-throwing
@@ -124,19 +150,51 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
     }
   }
 
-  private void send(ArrowMessage message) {
-    message.setCompressedBodyHolder(compressedBodies);
-    responseObserver.onNext(message);
-    sent(message);
-  }
+  @Override
+  public void putNext(ArrowRecordBatch batch, ArrowBuf metadata) {
+    try {
+      Preconditions.checkNotNull(batch, "batch must be provided");
+      final Schema schema = messageSchema;
+      if (schema == null) {
+        throw CallStatus.INTERNAL
+            .withDescription("Stream was not started, call start()")
+            .toRuntimeException();
+      }
+      // Fail here rather than on the peer, far from the bug.
+      RecordBatchChecks.check(schema, batch);
+    } catch (RuntimeException e) {
+      if (metadata != null) {
+        metadata.close();
+      }
+      throw e;
+    }
 
-  /**
-   * Called after a message is handed to gRPC, before it is closed.
-   *
-   * <p>Overridden by clients, where gRPC may serialize the message later (see {@link
-   * CompressedBodyHolder}).
-   */
-  protected void sent(ArrowMessage message) {}
+    waitUntilStreamReady();
+    // Rebuild the batch with our own references to its buffers, which the message releases (the
+    // rebuilt batch itself is not closed, as that would release them twice). This also lays the
+    // buffers out at 8-byte boundaries, as Flight pads them on the wire, whatever the application's
+    // batch says. The body is sent as it is, compressed or not: there is no codec. Otherwise this
+    // is exactly how putNext(ArrowBuf) sends the root's contents, including when the buffers may
+    // be read.
+    try (final ArrowMessage message =
+        new ArrowMessage(
+            new ArrowRecordBatch(
+                batch.getLength(),
+                batch.getNodes(),
+                batch.getBuffers(),
+                batch.getBodyCompression(),
+                batch.getVariadicBufferCounts(),
+                /* alignBuffers */ true,
+                /* retainBuffers */ true),
+            metadata,
+            tryZeroCopy,
+            option)) {
+      responseObserver.onNext(message);
+    } catch (Exception e) {
+      // As in putNext(ArrowBuf).
+      throw new RuntimeException("Could not free ArrowMessage", e);
+    }
+  }
 
   @Override
   public void putMetadata(ArrowBuf metadata) {
@@ -150,22 +208,12 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
 
   @Override
   public void error(Throwable ex) {
-    try {
-      responseObserver.onError(StatusUtils.toGrpcException(ex));
-    } finally {
-      // The caller may close its allocator as soon as this returns.
-      compressedBodies.writerDone();
-    }
+    responseObserver.onError(StatusUtils.toGrpcException(ex));
   }
 
   @Override
   public void completed() {
-    try {
-      responseObserver.onCompleted();
-    } finally {
-      // The caller may close its allocator as soon as this returns.
-      compressedBodies.writerDone();
-    }
+    responseObserver.onCompleted();
   }
 
   @Override

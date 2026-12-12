@@ -48,7 +48,7 @@ final class DictionaryUtils {
   /**
    * Generate all the necessary Flight messages to send a schema and associated dictionaries.
    *
-   * @param codec the codec used to compress dictionary batch bodies.
+   * @param codec the codec used to compress dictionary batch bodies as they are serialized.
    * @throws Exception if there was an error closing {@link ArrowMessage} objects. This is not
    *     generally expected.
    */
@@ -80,15 +80,23 @@ final class DictionaryUtils {
               Collections.singletonList(vector.getField()),
               Collections.singletonList(vector),
               count);
-      final VectorUnloader unloader =
-          new VectorUnloader(dictRoot, /* includeNullCount */ true, codec, /* alignBuffers */ true);
+      final VectorUnloader unloader = newUnloader(dictRoot);
       try (final ArrowDictionaryBatch dictionaryBatch =
               new ArrowDictionaryBatch(id, unloader.getRecordBatch());
-          final ArrowMessage message = new ArrowMessage(dictionaryBatch, option)) {
+          final ArrowMessage message = new ArrowMessage(dictionaryBatch, option, codec)) {
         messageCallback.accept(message);
       }
     }
     return schema;
+  }
+
+  /**
+   * Create an unloader for the batches that Flight writes. They include the null count and align
+   * buffers to be compatible with Flight/C++. They are not compressed: {@link ArrowMessage}
+   * compresses them as it is serialized.
+   */
+  static VectorUnloader newUnloader(VectorSchemaRoot root) {
+    return new VectorUnloader(root, /* includeNullCount */ true, /* codec */ null, true);
   }
 
   static void closeDictionaries(final Schema schema, final DictionaryProvider provider)
