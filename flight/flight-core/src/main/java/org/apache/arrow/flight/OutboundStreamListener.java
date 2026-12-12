@@ -19,7 +19,9 @@ package org.apache.arrow.flight;
 import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.dictionary.DictionaryProvider;
+import org.apache.arrow.vector.ipc.message.ArrowRecordBatch;
 import org.apache.arrow.vector.ipc.message.IpcOption;
+import org.apache.arrow.vector.types.pojo.Schema;
 
 /** An interface for writing data to a peer, client or server. */
 public interface OutboundStreamListener {
@@ -75,6 +77,25 @@ public interface OutboundStreamListener {
   void start(VectorSchemaRoot root, DictionaryProvider dictionaries, IpcOption option);
 
   /**
+   * Start sending data with the given schema, without a {@link VectorSchemaRoot}: record batches
+   * are then sent with {@link #putNext(ArrowRecordBatch, ArrowBuf)}, e.g. batches compressed in
+   * advance.
+   *
+   * <p>This method must be called before all others, except {@link #putMetadata(ArrowBuf)}. The
+   * schema and dictionary batches are written as by {@link #start(VectorSchemaRoot,
+   * DictionaryProvider, IpcOption)}; in particular, dictionaries are compressed with the codec of
+   * {@code option}.
+   *
+   * @param schema The schema, with dictionary-encoded fields as their indices, as in a {@link
+   *     VectorSchemaRoot}.
+   * @param dictionaries The dictionaries of the dictionary-encoded fields. May be null if there are
+   *     none.
+   */
+  default void start(Schema schema, DictionaryProvider dictionaries, IpcOption option) {
+    throw new UnsupportedOperationException("Not yet implemented.");
+  }
+
+  /**
    * Send the current contents of the associated {@link VectorSchemaRoot}.
    *
    * <p>This will not necessarily block until the message is actually sent; it may buffer messages
@@ -91,6 +112,34 @@ public interface OutboundStreamListener {
    *     implementation.
    */
   void putNext(ArrowBuf metadata);
+
+  /**
+   * Send a record batch as is, alongside application-defined metadata, rather than the contents of
+   * the associated {@link VectorSchemaRoot}. Use it to send batches that the application already
+   * has as {@link ArrowRecordBatch}es, e.g. compressed in advance, cached, or read from an IPC
+   * stream, without loading them into a root.
+   *
+   * <p>The batch's body is sent unchanged. If it is compressed, it is sent with its own codec,
+   * which need not be the one the stream was started with: in Arrow IPC each record batch says how
+   * it is compressed. If it is not compressed, it is not compressed here either.
+   *
+   * <p>The batch must match the stream's schema, with dictionary-encoded fields as their indices.
+   * Its field nodes and buffers are checked against the schema, but not its data.
+   *
+   * <p>The caller keeps ownership of the batch: it may close it, or send it again (e.g. on another
+   * call), as soon as this returns, but must not modify its buffers. This may be called whether the
+   * stream was started with a root or with a schema.
+   *
+   * <p>There is deliberately no {@code putNext(ArrowRecordBatch)}: it would make the existing
+   * {@code putNext(null)} ambiguous.
+   *
+   * @param metadata The metadata to send, or null. Ownership of the buffer is transferred to the
+   *     Flight implementation, even if this throws.
+   * @throws IllegalArgumentException if the batch does not match the stream's schema.
+   */
+  default void putNext(ArrowRecordBatch batch, ArrowBuf metadata) {
+    throw new UnsupportedOperationException("Not yet implemented.");
+  }
 
   /**
    * Send a pure metadata message without any associated data.

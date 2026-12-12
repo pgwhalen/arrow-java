@@ -143,9 +143,11 @@ class ArrowMessage implements AutoCloseable {
   private final MessageMetadataResult message;
   private final ArrowBuf appMetadata;
   private final List<ArrowBuf> bufs;
-  // Whether the body buffers are compressed, i.e. owned by this message alone; see
+  // Whether the body buffers are independent of the writer's vectors, so that the message must keep
+  // them alive by reference while gRPC needs them: a compressed body, which the codec allocated for
+  // this message, or a batch that the application supplied (and may close once it is sent). See
   // getCompressedBody().
-  private final boolean compressed;
+  private final boolean bodyHeldByReference;
   // Set by the writer before a compressed message is handed to gRPC; nullable.
   private volatile CompressedBodyHolder compressedBodies;
   // A copy of the compressed body, once its Arrow buffers are released; guarded by this; nullable.
@@ -160,7 +162,7 @@ class ArrowMessage implements AutoCloseable {
     bufs = ImmutableList.of();
     this.descriptor = descriptor;
     this.appMetadata = null;
-    this.compressed = false;
+    this.bodyHeldByReference = false;
     this.tryZeroCopyWrite = false;
   }
 
@@ -173,12 +175,26 @@ class ArrowMessage implements AutoCloseable {
    */
   public ArrowMessage(
       ArrowRecordBatch batch, ArrowBuf appMetadata, boolean tryZeroCopy, IpcOption option) {
+    this(batch, appMetadata, tryZeroCopy, option, isCompressed(batch));
+  }
+
+  /**
+   * As {@link #ArrowMessage(ArrowRecordBatch, ArrowBuf, boolean, IpcOption)}, where the caller says
+   * whether the body must be held by reference: true for a compressed body and for a batch the
+   * application supplied, false for a view of the writer's vectors.
+   */
+  ArrowMessage(
+      ArrowRecordBatch batch,
+      ArrowBuf appMetadata,
+      boolean tryZeroCopy,
+      IpcOption option,
+      boolean bodyHeldByReference) {
     this.writeOption = option;
     ByteBuffer serializedMessage = MessageSerializer.serializeMetadata(batch, writeOption);
     this.message =
         MessageMetadataResult.create(serializedMessage.slice(), serializedMessage.remaining());
     this.bufs = ImmutableList.copyOf(batch.getBuffers());
-    this.compressed = isCompressed(batch);
+    this.bodyHeldByReference = bodyHeldByReference;
     this.descriptor = null;
     this.appMetadata = appMetadata;
     this.tryZeroCopyWrite = tryZeroCopy;
@@ -194,7 +210,7 @@ class ArrowMessage implements AutoCloseable {
     this.bufs = ImmutableList.copyOf(batch.getDictionary().getBuffers());
     this.descriptor = null;
     this.appMetadata = null;
-    this.compressed = isCompressed(batch.getDictionary());
+    this.bodyHeldByReference = isCompressed(batch.getDictionary());
     this.tryZeroCopyWrite = false;
   }
 
@@ -210,7 +226,7 @@ class ArrowMessage implements AutoCloseable {
     this.bufs = ImmutableList.of();
     this.descriptor = null;
     this.appMetadata = appMetadata;
-    this.compressed = false;
+    this.bodyHeldByReference = false;
     this.tryZeroCopyWrite = false;
   }
 
@@ -221,7 +237,7 @@ class ArrowMessage implements AutoCloseable {
     this.bufs = ImmutableList.of();
     this.descriptor = descriptor;
     this.appMetadata = null;
-    this.compressed = false;
+    this.bodyHeldByReference = false;
     this.tryZeroCopyWrite = false;
   }
 
@@ -241,7 +257,7 @@ class ArrowMessage implements AutoCloseable {
     this.descriptor = descriptor;
     this.appMetadata = appMetadata;
     this.bufs = buf == null ? ImmutableList.of() : ImmutableList.of(buf);
-    this.compressed = false;
+    this.bodyHeldByReference = false;
     this.tryZeroCopyWrite = false;
   }
 
@@ -250,12 +266,12 @@ class ArrowMessage implements AutoCloseable {
   }
 
   /**
-   * The body buffers that only this message keeps alive: compressed buffers, which the codec
-   * allocated for this message. Empty for an uncompressed body, whose buffers belong to the
-   * writer's vectors.
+   * The body buffers that this message keeps alive by reference: compressed buffers, which the
+   * codec allocated for this message, and the buffers of a batch the application supplied. Empty
+   * for an uncompressed body unloaded from the writer's vectors.
    */
   List<ArrowBuf> getCompressedBody() {
-    return compressed ? bufs : ImmutableList.of();
+    return bodyHeldByReference ? bufs : ImmutableList.of();
   }
 
   /** Have the holder release the compressed body, if any, of the streams this serializes to. */
@@ -268,7 +284,7 @@ class ArrowMessage implements AutoCloseable {
    * Arrow buffers are released. The caller must hold a reference to them.
    */
   synchronized void moveCompressedBodyToHeap() {
-    if (!compressed || heapBody != null) {
+    if (!bodyHeldByReference || heapBody != null) {
       return;
     }
     final List<byte[]> copy = new ArrayList<>(bufs.size());
@@ -520,7 +536,7 @@ class ArrowMessage implements AutoCloseable {
    * @return InputStream
    */
   private InputStream asInputStream() {
-    if (!compressed) {
+    if (!bodyHeldByReference) {
       return serialize();
     }
     // Don't let the body be moved to the heap and released while it is being wrapped.
@@ -629,7 +645,7 @@ class ArrowMessage implements AutoCloseable {
       // large CompositeByteBuf we're creating here.
       // We never want additional memory copies so setting the limit to Integer.MAX_VALUE
       final int maxNumComponents = Integer.MAX_VALUE;
-      if (heapBody == null && (tryZeroCopyWrite || compressed)) {
+      if (heapBody == null && (tryZeroCopyWrite || bodyHeldByReference)) {
         // A compressed body is owned by this message alone, which the writer closes once it is
         // sent, so the stream must keep it alive until gRPC has read it, as with zero-copy.
         bb = new ArrowBufRetainingCompositeByteBuf(maxNumComponents, byteBufs, bufs);

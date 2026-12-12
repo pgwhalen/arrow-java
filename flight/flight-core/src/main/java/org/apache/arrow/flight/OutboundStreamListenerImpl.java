@@ -25,14 +25,20 @@ import org.apache.arrow.vector.VectorUnloader;
 import org.apache.arrow.vector.compression.CompressionCodec;
 import org.apache.arrow.vector.compression.CompressionUtil;
 import org.apache.arrow.vector.dictionary.DictionaryProvider;
+import org.apache.arrow.vector.dictionary.DictionaryProvider.MapDictionaryProvider;
+import org.apache.arrow.vector.ipc.message.ArrowRecordBatch;
 import org.apache.arrow.vector.ipc.message.IpcOption;
+import org.apache.arrow.vector.types.pojo.Schema;
 
 /** A base class for writing Arrow data to a Flight stream. */
 abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
   private final FlightDescriptor descriptor; // nullable
   protected final CallStreamObserver<ArrowMessage> responseObserver;
   protected final CompressedBodyHolder compressedBodies;
-  protected volatile VectorUnloader unloader; // null until stream started
+  protected volatile VectorUnloader unloader; // null until started with a root
+  // The schema as sent, in which dictionary-encoded fields have their value type; null until
+  // started. Record batches supplied by the application are checked against it.
+  protected volatile Schema messageSchema;
   protected IpcOption option; // null until stream started
   protected boolean tryZeroCopy = ArrowMessage.ENABLE_ZERO_COPY_WRITE;
 
@@ -60,11 +66,31 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
 
   @Override
   public void start(VectorSchemaRoot root, DictionaryProvider dictionaries, IpcOption option) {
+    Preconditions.checkNotNull(root, "root must be provided");
+    start(root.getSchema(), root, dictionaries, option);
+  }
+
+  @Override
+  public void start(Schema schema, DictionaryProvider dictionaries, IpcOption option) {
+    Preconditions.checkNotNull(schema, "schema must be provided");
+    start(
+        schema,
+        /* root */ null,
+        dictionaries == null ? new MapDictionaryProvider() : dictionaries,
+        option);
+  }
+
+  private void start(
+      Schema schema, VectorSchemaRoot root, DictionaryProvider dictionaries, IpcOption option) {
+    Preconditions.checkState(messageSchema == null, "Stream was already started");
+    Preconditions.checkNotNull(option, "option must be provided");
     this.option = option;
     final CompressionCodec codec = CompressionUtil.createCodec(option);
+    final Schema sent;
     try {
-      DictionaryUtils.generateSchemaMessages(
-          root.getSchema(), descriptor, dictionaries, option, codec, this::send);
+      sent =
+          DictionaryUtils.generateSchemaMessages(
+              schema, descriptor, dictionaries, option, codec, this::send);
     } catch (RuntimeException e) {
       // Propagate runtime exceptions, like those raised when trying to write unions with V4
       // metadata
@@ -75,9 +101,12 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
       // the exception
       throw new RuntimeException("Could not generate and send all schema messages", e);
     }
-    // We include the null count and align buffers to be compatible with Flight/C++
-    unloader =
-        new VectorUnloader(root, /* includeNullCount */ true, codec, /* alignBuffers */ true);
+    if (root != null) {
+      // We include the null count and align buffers to be compatible with Flight/C++
+      unloader =
+          new VectorUnloader(root, /* includeNullCount */ true, codec, /* alignBuffers */ true);
+    }
+    messageSchema = sent;
   }
 
   @Override
@@ -95,8 +124,15 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
   @Override
   public void putNext(ArrowBuf metadata) {
     if (unloader == null) {
+      if (metadata != null) {
+        metadata.close();
+      }
       throw CallStatus.INTERNAL
-          .withDescription("Stream was not started, call start()")
+          .withDescription(
+              messageSchema == null
+                  ? "Stream was not started, call start()"
+                  : "Stream was started without a VectorSchemaRoot, so there is nothing to send:"
+                      + " send ArrowRecordBatches with putNext(ArrowRecordBatch)")
           .toRuntimeException();
     }
 
@@ -120,6 +156,51 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
       // The user can't reasonably do anything about this, but if something does throw, we shouldn't
       // let
       // execution continue since other state (e.g. allocators) may be in an odd state.
+      throw new RuntimeException("Could not free ArrowMessage", e);
+    }
+  }
+
+  @Override
+  public void putNext(ArrowRecordBatch batch, ArrowBuf metadata) {
+    final ArrowRecordBatch ours;
+    try {
+      Preconditions.checkNotNull(batch, "batch must be provided");
+      final Schema schema = messageSchema;
+      if (schema == null) {
+        throw CallStatus.INTERNAL
+            .withDescription("Stream was not started, call start()")
+            .toRuntimeException();
+      }
+      // Fail here rather than on the peer, far from the bug.
+      RecordBatchChecks.check(schema, batch);
+      // Our own references to the buffers, which the message releases (ours itself is never
+      // closed, which would release them twice). Rebuilding the batch also lays the buffers out at
+      // 8-byte boundaries, as Flight pads them on the wire, whatever the application's batch says.
+      ours =
+          new ArrowRecordBatch(
+              batch.getLength(),
+              batch.getNodes(),
+              batch.getBuffers(),
+              batch.getBodyCompression(),
+              batch.getVariadicBufferCounts(),
+              /* alignBuffers */ true,
+              /* retainBuffers */ true);
+    } catch (RuntimeException e) {
+      if (metadata != null) {
+        metadata.close();
+      }
+      throw e;
+    }
+    // Zero-copy is safe whatever setUseZeroCopy says: the message holds references to the
+    // buffers, and the application must not modify them.
+    try (final ArrowMessage message =
+        new ArrowMessage(
+            ours, metadata, /* tryZeroCopy */ true, option, /* bodyHeldByReference */ true)) {
+      waitUntilStreamReady();
+      send(message);
+    } catch (RuntimeException e) {
+      throw e;
+    } catch (Exception e) {
       throw new RuntimeException("Could not free ArrowMessage", e);
     }
   }
