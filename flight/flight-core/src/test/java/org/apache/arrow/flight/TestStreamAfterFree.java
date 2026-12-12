@@ -43,6 +43,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 import org.apache.arrow.flight.auth.ServerAuthHandler;
 import org.apache.arrow.flight.impl.FlightServiceGrpc;
 import org.apache.arrow.memory.ArrowBuf;
@@ -53,6 +54,8 @@ import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VectorLoader;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.VectorUnloader;
+import org.apache.arrow.vector.compression.CompressionUtil;
+import org.apache.arrow.vector.compression.CompressionUtil.CodecType;
 import org.apache.arrow.vector.ipc.message.ArrowRecordBatch;
 import org.apache.arrow.vector.ipc.message.IpcOption;
 import org.apache.arrow.vector.types.pojo.ArrowType;
@@ -61,6 +64,8 @@ import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * A Flight writer closes each message, and the caller refills or frees its vectors, as soon as
@@ -76,6 +81,11 @@ import org.junit.jupiter.api.Test;
  *       second time fails, because the first serialization consumed its IPC header, and by then the
  *       body may have been freed as well.
  * </ol>
+ *
+ * <p>Each test runs with and without compression. A compressed message holds the same view of the
+ * writer's vectors and compresses it as gRPC serializes it, so it has the same bugs, except that
+ * its IPC header is built anew each time it is serialized ({@link #testMessageSerializedTwice}
+ * passes with compression).
  */
 public class TestStreamAfterFree {
   private static final Schema SCHEMA =
@@ -84,6 +94,10 @@ public class TestStreamAfterFree {
   private static final int BATCHES = 4;
 
   private BufferAllocator allocator;
+
+  static Stream<IpcOption> options() {
+    return Stream.of(IpcOption.DEFAULT, IpcOption.DEFAULT.withCompression(CodecType.ZSTD));
+  }
 
   @BeforeEach
   public void setUp() {
@@ -96,20 +110,16 @@ public class TestStreamAfterFree {
   }
 
   /** The writer refills the root between serializing a message and gRPC reading the stream. */
-  @Test
-  public void testStreamReadAfterRootRefilled() throws Exception {
+  @ParameterizedTest
+  @MethodSource("options")
+  public void testStreamReadAfterRootRefilled(IpcOption option) throws Exception {
     final MethodDescriptor.Marshaller<ArrowMessage> marshaller =
         ArrowMessage.createMarshaller(allocator);
     try (final VectorSchemaRoot root = VectorSchemaRoot.create(SCHEMA, allocator)) {
       fill(root, 1);
       final ArrowBuf data = ((IntVector) root.getVector("i")).getDataBuffer();
       final InputStream stream;
-      try (final ArrowMessage message =
-          new ArrowMessage(
-              new VectorUnloader(root).getRecordBatch(),
-              /* appMetadata */ null,
-              /* tryZeroCopy */ false,
-              IpcOption.DEFAULT)) {
+      try (final ArrowMessage message = flightMessage(root, option)) {
         stream = marshaller.stream(message);
       }
       // The writer moves on to the next batch.
@@ -118,7 +128,8 @@ public class TestStreamAfterFree {
 
       try (final InputStream s = stream;
           final ArrowMessage parsed = marshaller.parse(s)) {
-        // Reading the freed memory raises no error, but returns the next batch's data.
+        // Reading the freed memory raises no error, but returns the next batch's data. (Compressed,
+        // the stream fails to compress the freed buffers.)
         assertEquals(1, firstValue(parsed));
         assertTrue(data.refCnt() > 0, "The stream's body was freed before gRPC read it");
       }
@@ -129,16 +140,18 @@ public class TestStreamAfterFree {
    * End to end over the in-process transport: a DoGet producer that allocates each batch anew sends
    * every batch, and closes its root, before the client gets to read them.
    */
-  @Test
-  public void testInProcessDoGet() throws Exception {
+  @ParameterizedTest
+  @MethodSource("options")
+  public void testInProcessDoGet(IpcOption option) throws Exception {
     final String name = InProcessServerBuilder.generateName();
     final ExecutorService serverExecutor = Executors.newCachedThreadPool();
     final GatedExecutor clientExecutor = new GatedExecutor();
+    final Producer producer = new Producer(allocator, option);
     final Server server =
         InProcessServerBuilder.forName(name)
             .addService(
                 FlightGrpcUtils.createFlightService(
-                    allocator, new Producer(allocator), ServerAuthHandler.NO_OP, serverExecutor))
+                    allocator, producer, ServerAuthHandler.NO_OP, serverExecutor))
             .build()
             .start();
     final ManagedChannel channel =
@@ -147,7 +160,7 @@ public class TestStreamAfterFree {
       final FlightStream stream = client.getStream(new Ticket(new byte[0]));
       try {
         // Until the client reads them, gRPC holds every batch's serialized stream.
-        Producer.done.await();
+        producer.done.await();
         clientExecutor.open();
         final List<Integer> received = new ArrayList<>();
         while (stream.next()) {
@@ -170,12 +183,13 @@ public class TestStreamAfterFree {
    * Serializing a message must be repeatable, because a retry serializes it again. The first
    * serialization consumes the IPC header buffer, so the second one silently sends an empty header.
    */
-  @Test
-  public void testMessageSerializedTwice() throws Exception {
+  @ParameterizedTest
+  @MethodSource("options")
+  public void testMessageSerializedTwice(IpcOption option) throws Exception {
     final MethodDescriptor.Marshaller<ArrowMessage> marshaller =
         ArrowMessage.createMarshaller(allocator);
     try (final VectorSchemaRoot root = VectorSchemaRoot.create(SCHEMA, allocator);
-        final ArrowMessage message = recordBatchMessage(root, 1)) {
+        final ArrowMessage message = recordBatchMessage(root, 1, option)) {
       for (int attempt = 0; attempt < 2; attempt++) {
         try (final InputStream stream = marshaller.stream(message);
             final ArrowMessage parsed = marshaller.parse(stream)) {
@@ -190,15 +204,51 @@ public class TestStreamAfterFree {
   }
 
   /**
+   * As {@link #testMessageSerializedTwice}, for a batch the application compressed in advance and
+   * sends as it is, with {@code putNext(ArrowRecordBatch, ArrowBuf)}. Unlike a batch that Flight
+   * compresses, its IPC header is serialized once, up front, so it is consumed like an uncompressed
+   * one.
+   */
+  @Test
+  public void testBatchSentAsIsSerializedTwice() throws Exception {
+    final MethodDescriptor.Marshaller<ArrowMessage> marshaller =
+        ArrowMessage.createMarshaller(allocator);
+    final IpcOption zstd = IpcOption.DEFAULT.withCompression(CodecType.ZSTD);
+    try (final VectorSchemaRoot root = VectorSchemaRoot.create(SCHEMA, allocator)) {
+      fill(root, 1);
+      // As OutboundStreamListenerImpl#putNext(ArrowRecordBatch, ArrowBuf) sends it: no codec.
+      try (final ArrowMessage message =
+          new ArrowMessage(
+              new VectorUnloader(root, true, CompressionUtil.createCodec(zstd), true)
+                  .getRecordBatch(),
+              /* appMetadata */ null,
+              /* tryZeroCopy */ false,
+              IpcOption.DEFAULT)) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+          try (final InputStream stream = marshaller.stream(message);
+              final ArrowMessage parsed = marshaller.parse(stream)) {
+            assertEquals(
+                ArrowMessage.HeaderType.RECORD_BATCH,
+                parsed.getMessageType(),
+                "serialization " + (attempt + 1));
+            assertEquals(1, firstValue(parsed));
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * A retry serializes a message again after the writer closed it and refilled its root. The
    * replayed message should carry the original data.
    */
-  @Test
-  public void testMessageSerializedAgainAfterRootRefilled() throws Exception {
+  @ParameterizedTest
+  @MethodSource("options")
+  public void testMessageSerializedAgainAfterRootRefilled(IpcOption option) throws Exception {
     final MethodDescriptor.Marshaller<ArrowMessage> marshaller =
         ArrowMessage.createMarshaller(allocator);
     try (final VectorSchemaRoot root = VectorSchemaRoot.create(SCHEMA, allocator)) {
-      final ArrowMessage message = recordBatchMessage(root, 1);
+      final ArrowMessage message = recordBatchMessage(root, 1, option);
       try (final InputStream first = marshaller.stream(message);
           final ArrowMessage parsed = marshaller.parse(first)) {
         assertEquals(1, firstValue(parsed));
@@ -224,8 +274,9 @@ public class TestStreamAfterFree {
    * <p>This uses a retry policy so the retry is deterministic; gRPC replays messages the same way
    * on a transparent retry (e.g. when a server refuses a stream), which needs no configuration.
    */
-  @Test
-  public void testDoPutRetried() throws Exception {
+  @ParameterizedTest
+  @MethodSource("options")
+  public void testDoPutRetried(IpcOption option) throws Exception {
     final ExecutorService serverExecutor = Executors.newCachedThreadPool();
     final PutProducer producer = new PutProducer();
     final RefuseFirstAttempt refuseFirstAttempt = new RefuseFirstAttempt();
@@ -249,9 +300,9 @@ public class TestStreamAfterFree {
       final FlightClient.ClientStreamListener listener =
           client.startPut(
               FlightDescriptor.path("retried"),
-              root,
               new AsyncPutListener(),
               CallOptions.timeout(10, TimeUnit.SECONDS));
+      listener.start(root, /* dictionaries */ null, option);
       for (int batch = 0; batch < BATCHES; batch++) {
         root.clear();
         fill(root, batch);
@@ -339,13 +390,23 @@ public class TestStreamAfterFree {
   }
 
   /** Fill the root with {@code value} and create a (non-zero-copy) message for it. */
-  private static ArrowMessage recordBatchMessage(VectorSchemaRoot root, int value) {
+  private static ArrowMessage recordBatchMessage(
+      VectorSchemaRoot root, int value, IpcOption option) {
     fill(root, value);
+    return flightMessage(root, option);
+  }
+
+  /**
+   * A non-zero-copy message for the root's contents, as a Flight writer makes it: compressed as it
+   * is serialized, if the option compresses.
+   */
+  private static ArrowMessage flightMessage(VectorSchemaRoot root, IpcOption option) {
     return new ArrowMessage(
         new VectorUnloader(root).getRecordBatch(),
         /* appMetadata */ null,
         /* tryZeroCopy */ false,
-        IpcOption.DEFAULT);
+        option,
+        CompressionUtil.createCodec(option));
   }
 
   private static void fill(VectorSchemaRoot root, int value) {
@@ -367,18 +428,19 @@ public class TestStreamAfterFree {
 
   /** Writes batches 0, 1, ... with a fresh allocation for each, like a typical producer. */
   static final class Producer extends NoOpFlightProducer {
-    static final java.util.concurrent.CountDownLatch done =
-        new java.util.concurrent.CountDownLatch(1);
+    final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
     private final BufferAllocator allocator;
+    private final IpcOption option;
 
-    Producer(BufferAllocator allocator) {
+    Producer(BufferAllocator allocator, IpcOption option) {
       this.allocator = allocator;
+      this.option = option;
     }
 
     @Override
     public void getStream(CallContext context, Ticket ticket, ServerStreamListener listener) {
       try (final VectorSchemaRoot root = VectorSchemaRoot.create(SCHEMA, allocator)) {
-        listener.start(root);
+        listener.start(root, /* dictionaries */ null, option);
         for (int batch = 0; batch < BATCHES; batch++) {
           root.clear();
           fill(root, batch);
