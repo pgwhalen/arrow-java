@@ -147,10 +147,13 @@ class ArrowMessage implements AutoCloseable {
   private final List<ArrowBuf> bufs;
   // Compresses the body each time the message is serialized; null if the body is sent as it is.
   // The message itself only ever holds the uncompressed body (bufs), exactly as without
-  // compression: see CompressingStream.
+  // compression: see asInputStream.
   private final CompressionCodec codec;
-  // The IPC header for a given compressed body; null unless codec is set.
-  private final Function<List<ArrowBuf>, ByteBuffer> compressedHeader;
+  // Serializes the IPC header (FlightData.data_header, like `message`) to send with a given
+  // compressed body; null unless codec is set. The header records the offset and length of every
+  // body buffer, which are only known once the body has been compressed, so unlike `message` it
+  // cannot be serialized up front.
+  private final Function<List<ArrowBuf>, ByteBuffer> headerForCompressedBody;
   private final boolean tryZeroCopyWrite;
 
   public ArrowMessage(FlightDescriptor descriptor, Schema schema, IpcOption option) {
@@ -162,7 +165,7 @@ class ArrowMessage implements AutoCloseable {
     this.descriptor = descriptor;
     this.appMetadata = null;
     this.codec = null;
-    this.compressedHeader = null;
+    this.headerForCompressedBody = null;
     this.tryZeroCopyWrite = false;
   }
 
@@ -193,12 +196,14 @@ class ArrowMessage implements AutoCloseable {
       IpcOption option,
       CompressionCodec codec) {
     this.writeOption = option;
+    // The header for the body as given. With a codec, this is only used for the message type: the
+    // header that is sent is serialized again for the compressed body, by headerForCompressedBody.
     ByteBuffer serializedMessage = MessageSerializer.serializeMetadata(batch, writeOption);
     this.message =
         MessageMetadataResult.create(serializedMessage.slice(), serializedMessage.remaining());
     this.bufs = ImmutableList.copyOf(batch.getBuffers());
     this.codec = compresses(codec) ? codec : null;
-    this.compressedHeader =
+    this.headerForCompressedBody =
         this.codec == null
             ? null
             : compressed ->
@@ -218,6 +223,7 @@ class ArrowMessage implements AutoCloseable {
    */
   ArrowMessage(ArrowDictionaryBatch batch, IpcOption option, CompressionCodec codec) {
     this.writeOption = option;
+    // As for a record batch, the header for the body as given: see headerForCompressedBody.
     ByteBuffer serializedMessage = MessageSerializer.serializeMetadata(batch, writeOption);
     serializedMessage = serializedMessage.slice();
     this.message = MessageMetadataResult.create(serializedMessage, serializedMessage.remaining());
@@ -230,7 +236,7 @@ class ArrowMessage implements AutoCloseable {
     final long id = batch.getDictionaryId();
     final boolean isDelta = batch.isDelta();
     final ArrowRecordBatch dictionary = batch.getDictionary();
-    this.compressedHeader =
+    this.headerForCompressedBody =
         this.codec == null
             ? null
             : compressed ->
@@ -253,7 +259,7 @@ class ArrowMessage implements AutoCloseable {
     this.descriptor = null;
     this.appMetadata = appMetadata;
     this.codec = null;
-    this.compressedHeader = null;
+    this.headerForCompressedBody = null;
     this.tryZeroCopyWrite = false;
   }
 
@@ -265,7 +271,7 @@ class ArrowMessage implements AutoCloseable {
     this.descriptor = descriptor;
     this.appMetadata = null;
     this.codec = null;
-    this.compressedHeader = null;
+    this.headerForCompressedBody = null;
     this.tryZeroCopyWrite = false;
   }
 
@@ -286,7 +292,7 @@ class ArrowMessage implements AutoCloseable {
     this.appMetadata = appMetadata;
     this.bufs = buf == null ? ImmutableList.of() : ImmutableList.of(buf);
     this.codec = null;
-    this.compressedHeader = null;
+    this.headerForCompressedBody = null;
     this.tryZeroCopyWrite = false;
   }
 
@@ -524,10 +530,6 @@ class ArrowMessage implements AutoCloseable {
    *
    * <p>Implicitly, this transfers ownership of the contained buffers to the InputStream.
    *
-   * <p>A compressed body is not compressed here, but when gRPC first reads or drains the stream:
-   * see {@link CompressingStream}. Until then the stream, like the message, refers to the
-   * uncompressed body exactly as an uncompressed message's stream does.
-   *
    * <p><b>Known issue, GH-0000.</b> gRPC's marshaller contract treats a message as an immutable
    * value: gRPC may call this after {@code onNext} has returned (while a client call connects),
    * more than once (when a client call is retried, all messages sent so far are replayed), and may
@@ -536,8 +538,10 @@ class ArrowMessage implements AutoCloseable {
    *
    * <ol>
    *   <li>A body written without zero-copy is referenced without taking a reference, so a stream
-   *       read after the writer has refilled its root silently returns (or compresses) whatever is
-   *       there by then. Zero-copy streams do hold references.
+   *       read (or, for a compressed body, created) after the writer has refilled its root silently
+   *       returns (or compresses) whatever is there by then. Zero-copy streams, and streams of a
+   *       compressed body, do hold references, so they leak the body if gRPC drops them without
+   *       closing them.
    *   <li>Serializing an uncompressed batch consumes the header buffer, so serializing it again
    *       sends an empty IPC header. (A compressed batch's header is built anew each time.)
    *   <li>The writer closes the message right after {@code onNext}, and refills its root, so when
@@ -555,135 +559,6 @@ class ArrowMessage implements AutoCloseable {
    * @return InputStream
    */
   private InputStream asInputStream(BufferAllocator allocator) {
-    if (codec != null) {
-      return new CompressingStream(allocator);
-    }
-    final ByteBuffer metadata =
-        appMetadata != null && appMetadata.capacity() > 0 ? appMetadata.nioBuffer() : null;
-    return serialize(message, bufs, metadata);
-  }
-
-  /**
-   * A compressed message, as gRPC serializes it. It compresses the body when it is first read or
-   * drained, i.e. when the transport sends the message (or, on the in-process transport, when the
-   * peer reads it), into memory from Flight's own allocator rather than the writer's, which it
-   * releases as soon as gRPC is done with it.
-   *
-   * <p>So a compressed body has exactly the lifetime of an uncompressed one: until then, the stream
-   * refers to the uncompressed body as an uncompressed message's stream does, holding references to
-   * it only with zero-copy. Nothing needs to be released when the writer is done or the call ends:
-   * a stream that gRPC drops without reading holds no compressed memory, and the writer's allocator
-   * never holds any. On the Netty transport, which drains a stream as soon as it is written,
-   * compression happens in {@code onNext}, as it would if the writer compressed.
-   */
-  private final class CompressingStream extends InputStream implements Drainable {
-    private final BufferAllocator allocator;
-    // The references a zero-copy stream holds to the uncompressed body until it is compressed.
-    private List<ArrowBuf> retained;
-    // The app metadata, which the message frees once it is sent. It is copied into the serialized
-    // message in any case.
-    private final ByteBuffer appMetadataBytes;
-    // The serialized compressed message; null until the body is compressed.
-    private InputStream serialized;
-    private boolean closed;
-
-    CompressingStream(BufferAllocator allocator) {
-      this.allocator = allocator;
-      if (appMetadata != null && appMetadata.capacity() > 0) {
-        // The same bytes as an uncompressed message sends.
-        final ByteBuffer source = appMetadata.nioBuffer();
-        final byte[] bytes = new byte[source.remaining()];
-        source.get(bytes);
-        appMetadataBytes = ByteBuffer.wrap(bytes);
-      } else {
-        appMetadataBytes = null;
-      }
-      if (tryZeroCopyWrite) {
-        bufs.forEach(buf -> buf.getReferenceManager().retain());
-        retained = bufs;
-      } else {
-        retained = ImmutableList.of();
-      }
-    }
-
-    private synchronized InputStream serialized() throws IOException {
-      if (closed) {
-        throw new IOException("Stream is closed");
-      }
-      if (serialized == null) {
-        final List<ArrowBuf> compressed = new ArrayList<>(bufs.size());
-        try {
-          for (ArrowBuf buf : bufs) {
-            // The codec closes its input.
-            buf.getReferenceManager().retain();
-            compressed.add(codec.compress(allocator, buf));
-          }
-          final ByteBuffer header = compressedHeader.apply(compressed);
-          // The serialized stream takes its own references to the compressed buffers.
-          serialized =
-              serialize(
-                  MessageMetadataResult.create(header.slice(), header.remaining()),
-                  compressed,
-                  appMetadataBytes);
-        } finally {
-          compressed.forEach(ArrowBuf::close);
-          releaseRetained();
-        }
-      }
-      return serialized;
-    }
-
-    private void releaseRetained() {
-      retained.forEach(buf -> buf.getReferenceManager().release());
-      retained = ImmutableList.of();
-    }
-
-    @Override
-    public int drainTo(OutputStream target) throws IOException {
-      return ((Drainable) serialized()).drainTo(target);
-    }
-
-    @Override
-    public int read() throws IOException {
-      return serialized().read();
-    }
-
-    @Override
-    public int read(byte[] b, int off, int len) throws IOException {
-      return serialized().read(b, off, len);
-    }
-
-    @Override
-    public long skip(long n) throws IOException {
-      return serialized().skip(n);
-    }
-
-    @Override
-    public int available() throws IOException {
-      return serialized().available();
-    }
-
-    @Override
-    public synchronized void close() throws IOException {
-      if (closed) {
-        return;
-      }
-      closed = true;
-      if (serialized != null) {
-        serialized.close();
-      } else {
-        releaseRetained();
-      }
-    }
-  }
-
-  /**
-   * Serialize the message with the given IPC header and body: the message's own, or a compressed
-   * body, whose buffers the stream holds references to until gRPC closes it.
-   */
-  private InputStream serialize(
-      MessageMetadataResult header, List<ArrowBuf> body, ByteBuffer appMetadataBytes) {
-    final boolean compressedBody = body != bufs;
     if (message == null) {
       // If we have no IPC message, it's a pure-metadata message
       final FlightData.Builder builder = FlightData.newBuilder();
@@ -696,28 +571,72 @@ class ArrowMessage implements AutoCloseable {
       return NO_BODY_MARSHALLER.stream(builder.build());
     }
 
+    if (getMessageType() == HeaderType.SCHEMA) {
+      final ByteString bytes =
+          ByteString.copyFrom(message.getMessageBuffer(), message.bytesAfterMessage());
+
+      final FlightData.Builder builder = FlightData.newBuilder().setDataHeader(bytes);
+
+      if (descriptor != null) {
+        builder.setFlightDescriptor(descriptor);
+      }
+
+      Preconditions.checkArgument(bufs.isEmpty());
+      return NO_BODY_MARSHALLER.stream(builder.build());
+    }
+
+    Preconditions.checkArgument(
+        getMessageType() == HeaderType.RECORD_BATCH
+            || getMessageType() == HeaderType.DICTIONARY_BATCH);
+    // There may be no buffers in the case that we write only a null array
+    Preconditions.checkArgument(
+        descriptor == null, "Descriptor should only be included in the schema message.");
+
+    final ByteBuffer metadata =
+        appMetadata != null && appMetadata.capacity() > 0 ? appMetadata.nioBuffer() : null;
+    if (codec == null) {
+      return batchStream(message, bufs, metadata, /* retainBody */ tryZeroCopyWrite);
+    }
+
+    // The body is compressed now, rather than in the constructor, because the writer closes the
+    // message right after onNext, but gRPC can call this later (a client call queues messages
+    // until it connects, and replays them on retry). A compressed body that the message owned would
+    // be freed by then, while the uncompressed body is still the writer's (a dictionary, for the
+    // whole call). It is compressed into Flight's own allocator, and only the stream refers to it.
+    final List<ArrowBuf> compressed = new ArrayList<>(bufs.size());
+    try {
+      for (ArrowBuf buf : bufs) {
+        // The codec closes its input.
+        buf.getReferenceManager().retain();
+        compressed.add(codec.compress(allocator, buf));
+      }
+      final ByteBuffer header = headerForCompressedBody.apply(compressed);
+      return batchStream(
+          MessageMetadataResult.create(header.slice(), header.remaining()),
+          compressed,
+          metadata,
+          /* retainBody */ true);
+    } finally {
+      // The stream holds its own references to the compressed body.
+      compressed.forEach(ArrowBuf::close);
+    }
+  }
+
+  /**
+   * Serialize a record or dictionary batch with the given IPC header and body.
+   *
+   * @param retainBody Whether the stream holds references to the body until gRPC closes it, as with
+   *     zero-copy or for a compressed body, which only the stream refers to. Known issue, GH-0000:
+   *     such a stream leaks the body if gRPC drops it without closing it.
+   */
+  private InputStream batchStream(
+      MessageMetadataResult header,
+      List<ArrowBuf> body,
+      ByteBuffer appMetadataBytes,
+      boolean retainBody) {
     try {
       final ByteString bytes =
           ByteString.copyFrom(header.getMessageBuffer(), header.bytesAfterMessage());
-
-      if (getMessageType() == HeaderType.SCHEMA) {
-
-        final FlightData.Builder builder = FlightData.newBuilder().setDataHeader(bytes);
-
-        if (descriptor != null) {
-          builder.setFlightDescriptor(descriptor);
-        }
-
-        Preconditions.checkArgument(bufs.isEmpty());
-        return NO_BODY_MARSHALLER.stream(builder.build());
-      }
-
-      Preconditions.checkArgument(
-          getMessageType() == HeaderType.RECORD_BATCH
-              || getMessageType() == HeaderType.DICTIONARY_BATCH);
-      // There may be no buffers in the case that we write only a null array
-      Preconditions.checkArgument(
-          descriptor == null, "Descriptor should only be included in the schema message.");
 
       ByteArrayOutputStream baos = new ByteArrayOutputStream();
       CodedOutputStream cos = CodedOutputStream.newInstance(baos);
@@ -732,8 +651,7 @@ class ArrowMessage implements AutoCloseable {
       cos.writeTag(FlightData.DATA_BODY_FIELD_NUMBER, WireFormat.WIRETYPE_LENGTH_DELIMITED);
       int size = 0;
       List<ByteBuf> allBufs = new ArrayList<>();
-      for (int i = 0; i < body.size(); i++) {
-        final ArrowBuf b = body.get(i);
+      for (ArrowBuf b : body) {
         // [ARROW-11066] This creates a Netty buffer whose refcnt is INDEPENDENT of the backing
         // Arrow buffer. This is susceptible to use-after-free, so we subclass CompositeByteBuf
         // below to tie the Arrow buffer refcnt to the Netty buffer refcnt
@@ -778,9 +696,7 @@ class ArrowMessage implements AutoCloseable {
       // large CompositeByteBuf we're creating here.
       // We never want additional memory copies so setting the limit to Integer.MAX_VALUE
       final int maxNumComponents = Integer.MAX_VALUE;
-      if (tryZeroCopyWrite || compressedBody) {
-        // A compressed body is only referenced by this stream, so it must keep it alive until gRPC
-        // has read it, as with zero-copy.
+      if (retainBody) {
         bb = new ArrowBufRetainingCompositeByteBuf(maxNumComponents, byteBufs, body);
       } else {
         // Don't retain the buffers in the non-zero-copy path since we're copying them
@@ -811,8 +727,7 @@ class ArrowMessage implements AutoCloseable {
    * <p>This class solves that issue by bridging Arrow and Netty/gRPC. We increment the refcnt on a
    * set of Arrow backing buffers and decrement them once the Netty buffers are freed by gRPC.
    *
-   * <p>It is also used for compressed bodies, which only the stream owns (see {@link
-   * CompressingStream}).
+   * <p>It is also used for compressed bodies, which only the stream refers to.
    */
   private static final class ArrowBufRetainingCompositeByteBuf extends CompositeByteBuf {
     // Arrow buffers that back the Netty ByteBufs here; ByteBufs held by this class are

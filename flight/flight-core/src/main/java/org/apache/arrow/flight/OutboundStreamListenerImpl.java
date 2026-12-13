@@ -128,26 +128,7 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
                       + " send ArrowRecordBatches with putNext(ArrowRecordBatch, ArrowBuf)")
           .toRuntimeException();
     }
-
-    waitUntilStreamReady();
-    // close is a no-op if the message has been written to gRPC, otherwise frees the associated
-    // buffers
-    // in some code paths (e.g. if the call is cancelled), gRPC does not write the message, so we
-    // need to clean up
-    // ourselves. Normally, writing the ArrowMessage will transfer ownership of the data to
-    // gRPC/Netty.
-    try (final ArrowMessage message =
-        new ArrowMessage(unloader.getRecordBatch(), metadata, tryZeroCopy, option, codec)) {
-      responseObserver.onNext(message);
-    } catch (Exception e) {
-      // This exception comes from ArrowMessage#close, not responseObserver#onNext.
-      // Generally this should not happen - ArrowMessage's implementation only closes non-throwing
-      // things.
-      // The user can't reasonably do anything about this, but if something does throw, we shouldn't
-      // let
-      // execution continue since other state (e.g. allocators) may be in an odd state.
-      throw new RuntimeException("Could not free ArrowMessage", e);
-    }
+    send(unloader.getRecordBatch(), metadata, codec);
   }
 
   @Override
@@ -168,30 +149,47 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
       }
       throw e;
     }
+    // Send the batch exactly as the root's contents are sent, but with our own references to its
+    // buffers, which the message releases (the rebuilt batch itself is not closed, as that would
+    // release them twice). Rebuilding it also lays the buffers out at 8-byte boundaries, as Flight
+    // pads them on the wire, whatever the application's batch says. Its body is sent as it is,
+    // compressed or not, so there is no codec.
+    send(
+        new ArrowRecordBatch(
+            batch.getLength(),
+            batch.getNodes(),
+            batch.getBuffers(),
+            batch.getBodyCompression(),
+            batch.getVariadicBufferCounts(),
+            /* alignBuffers */ true,
+            /* retainBuffers */ true),
+        metadata,
+        /* codec */ null);
+  }
 
+  /**
+   * Send a record batch, taking ownership of its buffers and of the metadata.
+   *
+   * @param codec Compresses the body as it is sent, or null to send it as it is.
+   */
+  private void send(ArrowRecordBatch batch, ArrowBuf metadata, CompressionCodec codec) {
     waitUntilStreamReady();
-    // Rebuild the batch with our own references to its buffers, which the message releases (the
-    // rebuilt batch itself is not closed, as that would release them twice). This also lays the
-    // buffers out at 8-byte boundaries, as Flight pads them on the wire, whatever the application's
-    // batch says. The body is sent as it is, compressed or not: there is no codec. Otherwise this
-    // is exactly how putNext(ArrowBuf) sends the root's contents, including when the buffers may
-    // be read.
+    // close is a no-op if the message has been written to gRPC, otherwise frees the associated
+    // buffers
+    // in some code paths (e.g. if the call is cancelled), gRPC does not write the message, so we
+    // need to clean up
+    // ourselves. Normally, writing the ArrowMessage will transfer ownership of the data to
+    // gRPC/Netty.
     try (final ArrowMessage message =
-        new ArrowMessage(
-            new ArrowRecordBatch(
-                batch.getLength(),
-                batch.getNodes(),
-                batch.getBuffers(),
-                batch.getBodyCompression(),
-                batch.getVariadicBufferCounts(),
-                /* alignBuffers */ true,
-                /* retainBuffers */ true),
-            metadata,
-            tryZeroCopy,
-            option)) {
+        new ArrowMessage(batch, metadata, tryZeroCopy, option, codec)) {
       responseObserver.onNext(message);
     } catch (Exception e) {
-      // As in putNext(ArrowBuf).
+      // This exception comes from ArrowMessage#close, not responseObserver#onNext.
+      // Generally this should not happen - ArrowMessage's implementation only closes non-throwing
+      // things.
+      // The user can't reasonably do anything about this, but if something does throw, we shouldn't
+      // let
+      // execution continue since other state (e.g. allocators) may be in an odd state.
       throw new RuntimeException("Could not free ArrowMessage", e);
     }
   }

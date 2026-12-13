@@ -17,13 +17,11 @@
 package org.apache.arrow.flight;
 
 import java.util.Collections;
-import java.util.Iterator;
 import java.util.List;
 import org.apache.arrow.vector.TypeLayout;
 import org.apache.arrow.vector.compression.CompressionUtil;
 import org.apache.arrow.vector.ipc.message.ArrowBodyCompression;
 import org.apache.arrow.vector.ipc.message.ArrowRecordBatch;
-import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 
@@ -36,6 +34,13 @@ import org.apache.arrow.vector.types.pojo.Schema;
  * would otherwise be sent, and only fail on the peer, far from the bug.
  */
 final class RecordBatchChecks {
+  // What the schema calls for, counted over every field and its descendants.
+  private int fieldNodes;
+  // Buffers of the types with a fixed buffer count, and the fixed buffers of the others.
+  private long fixedBuffers;
+  // Fields without a fixed buffer count (view types), each with a variadic buffer count.
+  private int variadicFields;
+
   private RecordBatchChecks() {}
 
   /**
@@ -52,62 +57,63 @@ final class RecordBatchChecks {
       throw new IllegalArgumentException(
           "Record batch has an unknown compression codec: " + compression.getCodec());
     }
-    final Iterator<?> nodes = batch.getNodes().iterator();
-    final int[] buffers = {batch.getBuffers().size()};
-    final List<Long> variadic = batch.getVariadicBufferCounts();
-    final Iterator<Long> variadicCounts =
-        variadic == null ? Collections.emptyIterator() : variadic.iterator();
+
+    final RecordBatchChecks expected = new RecordBatchChecks();
     for (Field field : messageSchema.getFields()) {
-      consume(field, nodes, buffers, variadicCounts);
+      expected.countField(field);
     }
-    if (nodes.hasNext() || buffers[0] != 0 || variadicCounts.hasNext()) {
-      throw new IllegalArgumentException(
-          "Record batch does not match the stream's schema: it has "
-              + batch.getNodes().size()
-              + " field nodes and "
-              + batch.getBuffers().size()
-              + " buffers, which is more than the schema has fields and buffers: "
-              + messageSchema);
+    final List<Long> variadicBufferCounts =
+        batch.getVariadicBufferCounts() == null
+            ? Collections.emptyList()
+            : batch.getVariadicBufferCounts();
+    if (batch.getNodes().size() != expected.fieldNodes) {
+      throw mismatch(
+          messageSchema,
+          "it has " + batch.getNodes().size() + " field nodes, not " + expected.fieldNodes);
+    }
+    if (variadicBufferCounts.size() != expected.variadicFields) {
+      throw mismatch(
+          messageSchema,
+          "it has "
+              + variadicBufferCounts.size()
+              + " variadic buffer counts, not "
+              + expected.variadicFields);
+    }
+    // As in VectorLoader, each view field has its fixed buffers, then as many variadic buffers as
+    // its variadic buffer count says.
+    long buffers = expected.fixedBuffers;
+    for (long count : variadicBufferCounts) {
+      buffers += count;
+    }
+    if (batch.getBuffers().size() != buffers) {
+      throw mismatch(
+          messageSchema, "it has " + batch.getBuffers().size() + " buffers, not " + buffers);
     }
   }
 
-  private static void consume(
-      Field field, Iterator<?> nodes, int[] buffers, Iterator<Long> variadicCounts) {
-    if (!nodes.hasNext()) {
-      throw new IllegalArgumentException(
-          "Record batch does not match the stream's schema: no field node for field " + field);
-    }
-    nodes.next();
+  /** Count the field nodes and buffers that a field and its children call for. */
+  private void countField(Field field) {
+    fieldNodes++;
     if (field.getDictionary() != null) {
       // In the schema as sent, the field has the dictionary's value type; the batch has indices.
-      buffers[0] -= TypeLayout.getTypeBufferCount(field.getDictionary().getIndexType());
-      if (buffers[0] < 0) {
-        throw new IllegalArgumentException(
-            "Record batch does not match the stream's schema: not enough buffers for field "
-                + field);
-      }
+      fixedBuffers += TypeLayout.getTypeBufferCount(field.getDictionary().getIndexType());
       return;
     }
-    ArrowType type = field.getType();
-    if (type instanceof ArrowType.ExtensionType) {
-      type = ((ArrowType.ExtensionType) type).storageType();
-    }
-    long count = TypeLayout.getTypeBufferCount(type);
-    if (type instanceof ArrowType.Utf8View || type instanceof ArrowType.BinaryView) {
-      if (!variadicCounts.hasNext()) {
-        throw new IllegalArgumentException(
-            "Record batch does not match the stream's schema: no variadic buffer count for "
-                + field);
-      }
-      count += variadicCounts.next();
-    }
-    buffers[0] -= (int) count;
-    if (buffers[0] < 0) {
-      throw new IllegalArgumentException(
-          "Record batch does not match the stream's schema: not enough buffers for field " + field);
+    // TypeLayout sees through extension types to their storage.
+    fixedBuffers += TypeLayout.getTypeBufferCount(field.getType());
+    if (!TypeLayout.getTypeLayout(field.getType()).isFixedBufferCount()) {
+      variadicFields++;
     }
     for (Field child : field.getChildren()) {
-      consume(child, nodes, buffers, variadicCounts);
+      countField(child);
     }
+  }
+
+  private static IllegalArgumentException mismatch(Schema messageSchema, String detail) {
+    return new IllegalArgumentException(
+        "Record batch does not match the stream's schema: "
+            + detail
+            + ". Schema: "
+            + messageSchema);
   }
 }

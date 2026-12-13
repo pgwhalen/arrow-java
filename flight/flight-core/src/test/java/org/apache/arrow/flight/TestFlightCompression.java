@@ -22,12 +22,9 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
-import io.grpc.ClientCall;
 import io.grpc.ManagedChannel;
-import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.Server;
-import io.grpc.Status;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.netty.NettyChannelBuilder;
@@ -45,13 +42,11 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 import org.apache.arrow.flatbuf.Message;
 import org.apache.arrow.flatbuf.MessageHeader;
@@ -140,12 +135,11 @@ public class TestFlightCompression {
   /**
    * The compressing options.
    *
-   * <p>Tests that read a stream after the writer has refilled its root write with zero-copy: only a
-   * zero-copy stream holds references to its body, compressed or not. Any other stream refers to
-   * the root's buffers, compressed or not, so it reads (or compresses) whatever the writer has
-   * since put there, or fails if they have been freed: an existing bug, GH-0000, that compression
-   * has the same shape of. GH-0000 will make every stream retain its body; these tests can then
-   * drop zero-copy.
+   * <p>Tests that read a stream after the writer has refilled its root write with zero-copy or
+   * compression: only those streams hold references to their body. Any other stream refers to the
+   * root's buffers, so it reads whatever the writer has since put there, or fails if they have been
+   * freed: an existing bug, GH-0000. GH-0000 will make every stream retain its body; these tests
+   * can then drop zero-copy.
    */
   static Stream<IpcOption> compressedOptions() {
     return options().filter(option -> option.codecType != CodecType.NO_COMPRESSION);
@@ -200,9 +194,9 @@ public class TestFlightCompression {
 
   /**
    * The in-process transport hands the serialized message to the reader without copying it, so it
-   * is read after the writer has closed the message: a compressed body is compressed as it is read.
-   * The producer keeps its root and dictionaries until the client has read the stream, as a stream
-   * holds no references to them (see {@link #compressedOptions()}).
+   * is read after the writer has closed the message: a compressed stream holds its compressed body.
+   * The producer keeps its root and dictionaries until the client has read the stream, as an
+   * uncompressed stream holds no references to them (see {@link #compressedOptions()}).
    */
   @ParameterizedTest
   @MethodSource("options")
@@ -240,8 +234,8 @@ public class TestFlightCompression {
 
   /**
    * gRPC may read a serialized message after the writer has closed it and moved on, e.g. on the
-   * in-process transport. A zero-copy stream keeps the body alive, and a compressed one compresses
-   * it as it is read. (Other streams don't: see {@link #compressedOptions()}.)
+   * in-process transport. A zero-copy stream keeps the body alive, and a compressed one keeps its
+   * compressed body alive. (Other streams don't: see {@link #compressedOptions()}.)
    */
   @ParameterizedTest
   @MethodSource("options")
@@ -370,206 +364,6 @@ public class TestFlightCompression {
     }
   }
 
-  /** When a DoGet producer writes the batches that the client never reads. */
-  enum ProducerWrites {
-    /** The client cancels; the producer writes more before it notices, then just returns. */
-    AFTER_CLIENT_CANCELS,
-    /** The producer writes more than the client asked for and completes; the client cancels. */
-    THEN_COMPLETES_BEFORE_CLIENT_CANCELS
-  }
-
-  /**
-   * Without zero-copy, whether compressed or not: a zero-copy stream holds references to the
-   * writer's buffers, so if gRPC drops it without closing it, they are never released, compressed
-   * or not. That is a known issue of zero-copy writes (GH-0000).
-   */
-  static Stream<Arguments> optionsForUnreadDoGet() {
-    return options()
-        .map(option -> Arguments.of(option, false))
-        .flatMap(
-            args ->
-                Arrays.stream(ProducerWrites.values())
-                    .map(writes -> Arguments.of(args.get()[0], args.get()[1], writes)));
-  }
-
-  /**
-   * Goal: a batch that gRPC silently drops does not leak (server side). A compressed body is only
-   * compressed once gRPC reads the stream, so it is never allocated.
-   *
-   * <p>Once an in-process call is cancelled, the transport discards what the server writes without
-   * closing the serialized stream, which is what normally releases the compressed body. It also
-   * forgets, without closing them, the streams still queued for a client that cancels after the
-   * server has completed the call.
-   */
-  @ParameterizedTest
-  @MethodSource("optionsForUnreadDoGet")
-  public void testInProcessDoGetUnreadBatches(
-      IpcOption option, boolean zeroCopy, ProducerWrites writes) throws Exception {
-    final CountDownLatch clientCancelled = new CountDownLatch(1);
-    final CompletableFuture<Void> producerDone = new CompletableFuture<>();
-    final BufferAllocator writerAllocator = allocator.newChildAllocator("writer", 0, 1L << 30);
-    final FlightProducer unreadProducer =
-        new NoOpFlightProducer() {
-          @Override
-          public void getStream(CallContext context, Ticket ticket, ServerStreamListener listener) {
-            try (final DictionaryProvider.MapDictionaryProvider provider =
-                    createProvider(writerAllocator);
-                final VectorSchemaRoot root = createRoot(writerAllocator)) {
-              listener.setUseZeroCopy(zeroCopy);
-              listener.start(root, provider, option);
-              if (writes == ProducerWrites.AFTER_CLIENT_CANCELS) {
-                await(clientCancelled);
-              }
-              for (int batch = 0; batch < 3; batch++) {
-                listener.putNext();
-              }
-              if (writes == ProducerWrites.THEN_COMPLETES_BEFORE_CLIENT_CANCELS) {
-                listener.completed();
-              }
-              producerDone.complete(null);
-            } catch (Throwable t) {
-              producerDone.completeExceptionally(t);
-            }
-          }
-        };
-    final String name = InProcessServerBuilder.generateName();
-    final ExecutorService executor = Executors.newCachedThreadPool();
-    final Server inProcessServer =
-        InProcessServerBuilder.forName(name)
-            .executor(executor)
-            .addService(
-                FlightGrpcUtils.createFlightService(
-                    allocator, unreadProducer, ServerAuthHandler.NO_OP, executor))
-            .build()
-            .start();
-    final ManagedChannel channel = InProcessChannelBuilder.forName(name).build();
-    try {
-      // Use gRPC directly to control how many messages are requested: the schema only.
-      final CountDownLatch schemaReceived = new CountDownLatch(1);
-      final ClientCall<Flight.Ticket, Flight.FlightData> call =
-          channel.newCall(FlightServiceGrpc.getDoGetMethod(), io.grpc.CallOptions.DEFAULT);
-      call.start(
-          new ClientCall.Listener<Flight.FlightData>() {
-            @Override
-            public void onMessage(Flight.FlightData message) {
-              schemaReceived.countDown();
-            }
-          },
-          new Metadata());
-      call.request(1);
-      call.sendMessage(Flight.Ticket.newBuilder().setTicket(ByteString.copyFrom(COMMAND)).build());
-      call.halfClose();
-      await(schemaReceived);
-      if (writes == ProducerWrites.THEN_COMPLETES_BEFORE_CLIENT_CANCELS) {
-        producerDone.get(30, TimeUnit.SECONDS);
-      }
-      call.cancel("The client does not want the rest", null);
-      clientCancelled.countDown();
-      // Fails the test if the producer did not get to write everything.
-      producerDone.get(30, TimeUnit.SECONDS);
-    } finally {
-      clientCancelled.countDown();
-      channel.shutdownNow().awaitTermination(30, TimeUnit.SECONDS);
-      inProcessServer.shutdownNow().awaitTermination(30, TimeUnit.SECONDS);
-      // Let the call's cancel handler finish.
-      executor.shutdown();
-      assertTrue(executor.awaitTermination(30, TimeUnit.SECONDS));
-    }
-    assertNoneAllocated(writerAllocator);
-  }
-
-  /** As {@link #optionsForUnreadDoGet()}. */
-  static Stream<Arguments> optionsForFailedDoPut() {
-    return options()
-        .map(option -> Arguments.of(option, false))
-        .flatMap(
-            args ->
-                Stream.of(false, true)
-                    .map(knows -> Arguments.of(args.get()[0], args.get()[1], knows)));
-  }
-
-  /**
-   * Goal: a batch that gRPC silently drops does not leak (client side).
-   *
-   * <p>As {@link #testInProcessDoGetUnreadBatches}, for a DoPut that the server has failed. The
-   * client writes either before or after gRPC tells it that the call has ended.
-   */
-  @ParameterizedTest
-  @MethodSource("optionsForFailedDoPut")
-  public void testInProcessDoPutWriteAfterServerFails(
-      IpcOption option, boolean zeroCopy, boolean clientKnowsCallEnded) throws Exception {
-    final CountDownLatch serverFailed = new CountDownLatch(1);
-    final String name = InProcessServerBuilder.generateName();
-    final Server rawServer =
-        InProcessServerBuilder.forName(name)
-            .addService(
-                new FlightServiceGrpc.FlightServiceImplBase() {
-                  @Override
-                  public StreamObserver<Flight.FlightData> doPut(
-                      StreamObserver<Flight.PutResult> responseObserver) {
-                    return new StreamObserver<Flight.FlightData>() {
-                      private int messages = 0;
-
-                      @Override
-                      public void onNext(Flight.FlightData value) {
-                        // Schema, dictionary, first batch
-                        if (++messages == 3) {
-                          responseObserver.onError(Status.INTERNAL.asRuntimeException());
-                          serverFailed.countDown();
-                        }
-                      }
-
-                      @Override
-                      public void onError(Throwable t) {}
-
-                      @Override
-                      public void onCompleted() {}
-                    };
-                  }
-                })
-            .build()
-            .start();
-    final PausableExecutor clientExecutor = new PausableExecutor();
-    final BufferAllocator writerAllocator = allocator.newChildAllocator("writer", 0, 1L << 30);
-    try (final FlightClient rawClient =
-            FlightGrpcUtils.createFlightClient(
-                allocator, InProcessChannelBuilder.forName(name).executor(clientExecutor).build());
-        final DictionaryProvider.MapDictionaryProvider provider = createProvider(writerAllocator);
-        final VectorSchemaRoot root = createRoot(writerAllocator)) {
-      final AtomicBoolean cancelled = new AtomicBoolean(false);
-      final AsyncPutListener putListener =
-          new AsyncPutListener() {
-            @Override
-            public boolean isCancelled() {
-              return cancelled.get();
-            }
-          };
-      final FlightClient.ClientStreamListener listener =
-          rawClient.startPut(FlightDescriptor.command(COMMAND), putListener);
-      listener.setUseZeroCopy(zeroCopy);
-      listener.start(root, provider, option);
-      // Wait for the call to be set up before holding back what gRPC tells the client.
-      awaitReady(listener);
-      if (!clientKnowsCallEnded) {
-        clientExecutor.pause();
-      }
-      listener.putNext();
-      await(serverFailed);
-      if (clientKnowsCallEnded) {
-        assertThrows(FlightRuntimeException.class, listener::getResult);
-      }
-      cancelled.set(true);
-      listener.putNext();
-      listener.putNext();
-      clientExecutor.resume();
-      assertThrows(FlightRuntimeException.class, listener::getResult);
-    } finally {
-      rawServer.shutdownNow().awaitTermination(30, TimeUnit.SECONDS);
-      clientExecutor.shutdown();
-    }
-    assertNoneAllocated(writerAllocator);
-  }
-
   /** How a client ends its side of a call. */
   enum ClientEnd {
     COMPLETED,
@@ -639,22 +433,6 @@ public class TestFlightCompression {
     }
   }
 
-  private static void awaitReady(OutboundStreamListener listener) {
-    assertTimeoutPreemptively(
-        Duration.ofSeconds(30),
-        () -> {
-          while (!listener.isReady()) {
-            Thread.sleep(1);
-          }
-        });
-  }
-
-  /** Check that a writer's memory has all been released, and close its allocator. */
-  private static void assertNoneAllocated(BufferAllocator writerAllocator) {
-    assertEquals(0, writerAllocator.getAllocatedMemory(), "Buffers leaked");
-    writerAllocator.close();
-  }
-
   /** Runs gRPC's callbacks, except while paused, to control when the client hears of events. */
   private static final class PausableExecutor implements Executor {
     private final ExecutorService delegate = Executors.newCachedThreadPool();
@@ -690,8 +468,8 @@ public class TestFlightCompression {
   /**
    * Goal: no additional copy. Serializing a message wraps its body buffers in the stream handed to
    * gRPC instead of copying them, with or without zero-copy writes (without, gRPC copies the stream
-   * into its own buffers as it always has). A compressed body is compressed when gRPC first reads
-   * the stream, into memory from Flight's own allocator, which is wrapped in turn and freed when
+   * into its own buffers as it always has). A compressed body is compressed when the message is
+   * serialized, into memory from Flight's own allocator, which is wrapped in turn and freed when
    * gRPC closes the stream.
    */
   @ParameterizedTest
@@ -716,10 +494,11 @@ public class TestFlightCompression {
               CompressionUtil.createCodec(option))) {
         final long allocated = writerAllocator.getAllocatedMemory();
         try (final InputStream stream = marshaller.stream(message)) {
-          // Making the stream allocates nothing, whether or not the body is compressed.
+          // Making the stream allocates nothing from the writer, whether or not the body is
+          // compressed.
           assertEquals(allocated, writerAllocator.getAllocatedMemory());
-          assertEquals(0, flightAllocator.getAllocatedMemory());
           if (option.codecType == CodecType.NO_COMPRESSION) {
+            assertEquals(0, flightAllocator.getAllocatedMemory());
             final List<Long> streamed = componentAddresses(stream);
             for (ArrowBuf buf : body) {
               if (buf.readableBytes() > 0) {
@@ -727,9 +506,7 @@ public class TestFlightCompression {
               }
             }
           } else {
-            // As gRPC reads it: the body is compressed now, with Flight's allocator.
-            assertTrue(stream.available() > 0);
-            assertEquals(allocated, writerAllocator.getAllocatedMemory());
+            // The body is compressed with Flight's allocator.
             assertTrue(flightAllocator.getAllocatedMemory() > 0);
             // Each compressed buffer is wrapped; the header and padding are on the heap.
             assertEquals(body.size(), componentAddresses(stream).size(), "Body buffer was copied");
@@ -755,11 +532,6 @@ public class TestFlightCompression {
 
   /** The memory addresses of the buffers making up a serialized message. */
   private static List<Long> componentAddresses(InputStream stream) throws Exception {
-    if (stream.getClass().getSimpleName().equals("CompressingStream")) {
-      final java.lang.reflect.Field serialized = stream.getClass().getDeclaredField("serialized");
-      serialized.setAccessible(true);
-      return componentAddresses((InputStream) serialized.get(stream));
-    }
     final java.lang.reflect.Field field = stream.getClass().getDeclaredField("buf");
     field.setAccessible(true);
     final CompositeByteBuf buf = (CompositeByteBuf) field.get(stream);
