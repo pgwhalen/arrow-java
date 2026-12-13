@@ -34,13 +34,6 @@ import org.apache.arrow.vector.types.pojo.Schema;
  * would otherwise be sent, and only fail on the peer, far from the bug.
  */
 final class RecordBatchChecks {
-  // What the schema calls for, counted over every field and its descendants.
-  private int fieldNodes;
-  // Buffers of the types with a fixed buffer count, and the fixed buffers of the others.
-  private long fixedBuffers;
-  // Fields without a fixed buffer count (view types), each with a variadic buffer count.
-  private int variadicFields;
-
   private RecordBatchChecks() {}
 
   /**
@@ -58,7 +51,7 @@ final class RecordBatchChecks {
           "Record batch has an unknown compression codec: " + compression.getCodec());
     }
 
-    final RecordBatchChecks expected = new RecordBatchChecks();
+    final SchemaLayout expected = new SchemaLayout();
     for (Field field : messageSchema.getFields()) {
       expected.countField(field);
     }
@@ -91,21 +84,30 @@ final class RecordBatchChecks {
     }
   }
 
-  /** Count the field nodes and buffers that a field and its children call for. */
-  private void countField(Field field) {
-    fieldNodes++;
-    if (field.getDictionary() != null) {
-      // In the schema as sent, the field has the dictionary's value type; the batch has indices.
-      fixedBuffers += TypeLayout.getTypeBufferCount(field.getDictionary().getIndexType());
-      return;
-    }
-    // TypeLayout sees through extension types to their storage.
-    fixedBuffers += TypeLayout.getTypeBufferCount(field.getType());
-    if (!TypeLayout.getTypeLayout(field.getType()).isFixedBufferCount()) {
-      variadicFields++;
-    }
-    for (Field child : field.getChildren()) {
-      countField(child);
+  /** The field nodes and buffers that a schema calls for, counted over every field and child. */
+  private static final class SchemaLayout {
+    private int fieldNodes;
+    // Buffers of the types with a fixed buffer count, and the fixed buffers of the others.
+    private long fixedBuffers;
+    // Fields without a fixed buffer count (view types), each with a variadic buffer count.
+    private int variadicFields;
+
+    /** Count the field nodes and buffers that a field and its children call for. */
+    private void countField(Field field) {
+      fieldNodes++;
+      if (field.getDictionary() != null) {
+        // In the schema as sent, the field has the dictionary's value type; the batch has indices.
+        fixedBuffers += TypeLayout.getTypeBufferCount(field.getDictionary().getIndexType());
+        return;
+      }
+      // TypeLayout sees through extension types to their storage.
+      fixedBuffers += TypeLayout.getTypeBufferCount(field.getType());
+      if (!TypeLayout.getTypeLayout(field.getType()).isFixedBufferCount()) {
+        variadicFields++;
+      }
+      for (Field child : field.getChildren()) {
+        countField(child);
+      }
     }
   }
 
