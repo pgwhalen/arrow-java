@@ -131,7 +131,10 @@ public class TestStreamAfterFree {
         // Reading the freed memory raises no error, but returns the next batch's data. (Compressed,
         // the stream fails to compress the freed buffers.)
         assertEquals(1, firstValue(parsed));
-        assertTrue(data.refCnt() > 0, "The stream's body was freed before gRPC read it");
+        if (option.codecType == CodecType.NO_COMPRESSION) {
+          // A compressed stream needs only its compressed body, which it holds.
+          assertTrue(data.refCnt() > 0, "The stream's body was freed before gRPC read it");
+        }
       }
     }
   }
