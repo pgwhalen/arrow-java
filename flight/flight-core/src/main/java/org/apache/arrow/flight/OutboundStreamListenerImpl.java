@@ -17,7 +17,9 @@
 package org.apache.arrow.flight;
 
 import io.grpc.stub.CallStreamObserver;
+import java.io.IOException;
 import org.apache.arrow.flight.grpc.StatusUtils;
+import org.apache.arrow.flight.impl.Flight;
 import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -25,7 +27,8 @@ import org.apache.arrow.vector.VectorUnloader;
 import org.apache.arrow.vector.compression.CompressionCodec;
 import org.apache.arrow.vector.compression.CompressionUtil;
 import org.apache.arrow.vector.dictionary.DictionaryProvider;
-import org.apache.arrow.vector.dictionary.DictionaryProvider.MapDictionaryProvider;
+import org.apache.arrow.vector.ipc.ArrowWriter;
+import org.apache.arrow.vector.ipc.message.ArrowDictionaryBatch;
 import org.apache.arrow.vector.ipc.message.ArrowRecordBatch;
 import org.apache.arrow.vector.ipc.message.IpcOption;
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -36,11 +39,11 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
   protected final CallStreamObserver<ArrowMessage> responseObserver;
   protected volatile VectorUnloader unloader; // null until started with a root
   protected IpcOption option; // null until stream started
-  // Compresses the root's record batches as they are serialized; null until stream started.
+  // Compresses the root's record batches as they are serialized; null until started with a root.
   private CompressionCodec codec;
-  // The schema as sent, in which dictionary-encoded fields have their value type; null until
-  // started. Record batches supplied by the application are checked against it.
-  private volatile Schema messageSchema;
+  // Null until started with a writer.
+  private volatile ArrowWriter writer;
+  private final WriterSink writerSink = new WriterSink();
   protected boolean tryZeroCopy = ArrowMessage.ENABLE_ZERO_COPY_WRITE;
 
   OutboundStreamListenerImpl(
@@ -64,30 +67,13 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
   @Override
   public void start(VectorSchemaRoot root, DictionaryProvider dictionaries, IpcOption option) {
     Preconditions.checkNotNull(root, "root must be provided");
-    start(root.getSchema(), root, dictionaries, option);
-  }
-
-  @Override
-  public void start(Schema schema, DictionaryProvider dictionaries, IpcOption option) {
-    Preconditions.checkNotNull(schema, "schema must be provided");
-    start(
-        schema,
-        /* root */ null,
-        dictionaries == null ? new MapDictionaryProvider() : dictionaries,
-        option);
-  }
-
-  private void start(
-      Schema schema, VectorSchemaRoot root, DictionaryProvider dictionaries, IpcOption option) {
     this.option = option;
     // Throws if the codec is unavailable, e.g. arrow-compression is not on the classpath, before
     // anything is sent.
     final CompressionCodec codec = CompressionUtil.createCodec(option);
-    final Schema sent;
     try {
-      sent =
-          DictionaryUtils.generateSchemaMessages(
-              schema, descriptor, dictionaries, option, codec, responseObserver::onNext);
+      DictionaryUtils.generateSchemaMessages(
+          root.getSchema(), descriptor, dictionaries, option, codec, responseObserver::onNext);
     } catch (RuntimeException e) {
       // Propagate runtime exceptions, like those raised when trying to write unions with V4
       // metadata
@@ -99,10 +85,24 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
       throw new RuntimeException("Could not generate and send all schema messages", e);
     }
     this.codec = codec;
-    if (root != null) {
-      unloader = DictionaryUtils.newUnloader(root);
+    unloader = DictionaryUtils.newUnloader(root);
+  }
+
+  @Override
+  public void start(ArrowWriter writer) {
+    Preconditions.checkNotNull(writer, "writer must be provided");
+    // Throws if the writer has already started, before anything is sent.
+    writer.setMessageSink(writerSink);
+    try {
+      // Sends the schema. Dictionaries are sent by the writer with its first batch.
+      writer.start();
+    } catch (IOException e) {
+      throw CallStatus.INTERNAL
+          .withCause(e)
+          .withDescription("Could not send the schema: " + e)
+          .toRuntimeException();
     }
-    messageSchema = sent;
+    this.writer = writer;
   }
 
   @Override
@@ -119,52 +119,18 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
 
   @Override
   public void putNext(ArrowBuf metadata) {
+    final ArrowWriter writer = this.writer;
+    if (writer != null) {
+      writerSink.writeBatch(writer, metadata);
+      return;
+    }
     if (unloader == null) {
       throw CallStatus.INTERNAL
-          .withDescription(
-              messageSchema == null
-                  ? "Stream was not started, call start()"
-                  : "Stream was started without a VectorSchemaRoot, so there is nothing to send:"
-                      + " send ArrowRecordBatches with putNext(ArrowRecordBatch, ArrowBuf)")
+          .withDescription("Stream was not started, call start()")
           .toRuntimeException();
     }
-    send(unloader.getRecordBatch(), metadata, codec);
-  }
-
-  @Override
-  public void putNext(ArrowRecordBatch batch, ArrowBuf metadata) {
-    try {
-      Preconditions.checkNotNull(batch, "batch must be provided");
-      final Schema schema = messageSchema;
-      if (schema == null) {
-        throw CallStatus.INTERNAL
-            .withDescription("Stream was not started, call start()")
-            .toRuntimeException();
-      }
-      // Fail here rather than on the peer, far from the bug.
-      RecordBatchChecks.check(schema, batch);
-    } catch (RuntimeException e) {
-      if (metadata != null) {
-        metadata.close();
-      }
-      throw e;
-    }
-    // Send the batch exactly as the root's contents are sent, but with our own references to its
-    // buffers, which the message releases (the rebuilt batch itself is not closed, as that would
-    // release them twice). Rebuilding it also lays the buffers out at 8-byte boundaries, as Flight
-    // pads them on the wire, whatever the application's batch says. Its body is sent as it is,
-    // compressed or not, so there is no codec.
-    send(
-        new ArrowRecordBatch(
-            batch.getLength(),
-            batch.getNodes(),
-            batch.getBuffers(),
-            batch.getBodyCompression(),
-            batch.getVariadicBufferCounts(),
-            /* alignBuffers */ true,
-            /* retainBuffers */ true),
-        metadata,
-        /* codec */ null);
+    waitUntilStreamReady();
+    send(unloader.getRecordBatch(), metadata, option, codec);
   }
 
   /**
@@ -172,8 +138,8 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
    *
    * @param codec Compresses the body as it is sent, or null to send it as it is.
    */
-  private void send(ArrowRecordBatch batch, ArrowBuf metadata, CompressionCodec codec) {
-    waitUntilStreamReady();
+  private void send(
+      ArrowRecordBatch batch, ArrowBuf metadata, IpcOption option, CompressionCodec codec) {
     // close is a no-op if the message has been written to gRPC, otherwise frees the associated
     // buffers
     // in some code paths (e.g. if the call is cancelled), gRPC does not write the message, so we
@@ -217,5 +183,102 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
   @Override
   public void setUseZeroCopy(boolean enabled) {
     tryZeroCopy = enabled;
+  }
+
+  /**
+   * Sends the messages of a writer given to {@link #start(ArrowWriter)}.
+   *
+   * <p>They are sent exactly as the messages of a stream started with a root: the root's contents
+   * and the dictionaries come uncompressed with the writer's codec, and are compressed as gRPC
+   * serializes them (see {@link ArrowMessage#asInputStream()}). A batch the writer gives as it is
+   * (see {@link ArrowWriter#writeBatch(ArrowRecordBatch)}) is sent like the root's contents, with
+   * its body unchanged.
+   */
+  private final class WriterSink implements ArrowWriter.MessageSink {
+    // Schema as sent, in which dictionary-encoded fields have their value type; batches given as
+    // they are are checked against it. Null until the writer has started.
+    private Schema messageSchema;
+    // The metadata of the putNext() in progress, until a record batch takes it.
+    private ArrowBuf pendingMetadata;
+    private boolean batchWritten;
+
+    /** Have the writer write a batch, taking ownership of the metadata even if this throws. */
+    void writeBatch(ArrowWriter writer, ArrowBuf metadata) {
+      try {
+        waitUntilStreamReady();
+        pendingMetadata = metadata;
+        batchWritten = false;
+        try {
+          writer.writeBatch();
+        } catch (IOException e) {
+          throw CallStatus.INTERNAL
+              .withCause(e)
+              .withDescription("Could not write the batch: " + e)
+              .toRuntimeException();
+        }
+        if (!batchWritten) {
+          throw new IllegalStateException("ArrowWriter#writeBatch() wrote no record batch");
+        }
+      } finally {
+        if (pendingMetadata != null) {
+          pendingMetadata.close();
+          pendingMetadata = null;
+        }
+      }
+    }
+
+    private void sendAndClose(ArrowMessage message) {
+      try (message) {
+        responseObserver.onNext(message);
+      } catch (RuntimeException e) {
+        throw e;
+      } catch (Exception e) {
+        // From ArrowMessage#close, which only closes non-throwing things.
+        throw new RuntimeException("Could not free ArrowMessage", e);
+      }
+    }
+
+    @Override
+    public void writeSchema(Schema schema, IpcOption option) {
+      final Flight.FlightDescriptor protoDescriptor =
+          descriptor == null ? null : descriptor.toProtocol();
+      sendAndClose(new ArrowMessage(protoDescriptor, schema, option));
+      messageSchema = schema;
+    }
+
+    @Override
+    public void writeDictionaryBatch(
+        ArrowDictionaryBatch batch, IpcOption option, CompressionCodec codec) {
+      // The message holds its own references to the dictionary's buffers.
+      sendAndClose(new ArrowMessage(batch, option, codec));
+    }
+
+    @Override
+    public void writeRecordBatch(ArrowRecordBatch batch, IpcOption option, CompressionCodec codec) {
+      Preconditions.checkNotNull(batch, "batch must be provided");
+      if (codec == null) {
+        // A batch given as it is. Fail here rather than on the peer, far from the bug.
+        RecordBatchChecks.check(messageSchema, batch);
+      }
+      final ArrowBuf metadata = pendingMetadata;
+      pendingMetadata = null;
+      batchWritten = true;
+      // Send the batch with our own references to its buffers, which the message releases (the
+      // rebuilt batch itself is not closed, as that would release them twice): the writer closes
+      // its batch once this returns. Rebuilding it also lays the buffers out at 8-byte boundaries,
+      // as Flight pads them on the wire, whatever the writer's batch says.
+      send(
+          new ArrowRecordBatch(
+              batch.getLength(),
+              batch.getNodes(),
+              batch.getBuffers(),
+              batch.getBodyCompression(),
+              batch.getVariadicBufferCounts(),
+              /* alignBuffers */ true,
+              /* retainBuffers */ true),
+          metadata,
+          option,
+          codec);
+    }
   }
 }

@@ -43,8 +43,56 @@ import org.apache.arrow.vector.validate.MetadataV4UnionChecker;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Abstract base class for implementing Arrow writers for IPC over a WriteChannel. */
+/**
+ * Abstract base class for implementing Arrow writers for IPC over a WriteChannel.
+ *
+ * <p>A writer's messages can instead be directed to a {@link MessageSink}, e.g. by Arrow Flight,
+ * which sends each message as a Flight message: see {@link #setMessageSink(MessageSink)}.
+ */
 public abstract class ArrowWriter implements AutoCloseable {
+
+  /**
+   * Receives the IPC messages of an {@link ArrowWriter} in place of its channel, e.g. to send them
+   * over a transport that frames IPC messages itself, such as Arrow Flight.
+   *
+   * <p>The sink receives only messages: no stream or file framing (e.g. the end-of-stream marker or
+   * the file footer) is written for it. It does not take ownership of the batches it is given: they
+   * are closed once the method returns, so it must retain any buffer it keeps.
+   */
+  public interface MessageSink {
+    /**
+     * Writes the schema message.
+     *
+     * @param schema The schema, in message format: dictionary-encoded fields have the type of their
+     *     dictionary values.
+     * @param option The writer's IPC options.
+     */
+    void writeSchema(Schema schema, IpcOption option) throws IOException;
+
+    /**
+     * Writes a dictionary batch.
+     *
+     * @param batch The dictionary batch. Its body is uncompressed if {@code codec} compresses.
+     * @param option The writer's IPC options.
+     * @param codec Compresses the body as it is written; null (or a codec for {@code
+     *     NO_COMPRESSION}) to write the body as it is.
+     */
+    void writeDictionaryBatch(ArrowDictionaryBatch batch, IpcOption option, CompressionCodec codec)
+        throws IOException;
+
+    /**
+     * Writes a record batch.
+     *
+     * @param batch The record batch. Its body is uncompressed if {@code codec} compresses;
+     *     otherwise it is written as it is, and may already be compressed (e.g. a batch given to
+     *     {@link ArrowWriter#writeBatch(ArrowRecordBatch)}).
+     * @param option The writer's IPC options.
+     * @param codec Compresses the body as it is written; null (or a codec for {@code
+     *     NO_COMPRESSION}) to write the body as it is.
+     */
+    void writeRecordBatch(ArrowRecordBatch batch, IpcOption option, CompressionCodec codec)
+        throws IOException;
+  }
 
   protected static final Logger LOGGER = LoggerFactory.getLogger(ArrowWriter.class);
 
@@ -53,6 +101,9 @@ public abstract class ArrowWriter implements AutoCloseable {
   protected final WriteChannel out;
 
   private final VectorUnloader unloader;
+  // Unloads the root without compressing it, for a sink, which compresses as it writes.
+  private final VectorUnloader sinkUnloader;
+  private MessageSink sink; // null: messages are written to `out`
   private final DictionaryProvider dictionaryProvider;
   private final Set<Long> dictionaryIdsUsed = new HashSet<>();
 
@@ -126,6 +177,8 @@ public abstract class ArrowWriter implements AutoCloseable {
     this.codec = CompressionUtil.createCodec(compressionFactory, this.option);
     this.unloader =
         new VectorUnloader(root, /*includeNullCount*/ true, codec, /*alignBuffers*/ true);
+    this.sinkUnloader =
+        new VectorUnloader(root, /*includeNullCount*/ true, /*codec*/ null, /*alignBuffers*/ true);
 
     List<Field> fields = new ArrayList<>(root.getSchema().getFields().size());
 
@@ -183,12 +236,57 @@ public abstract class ArrowWriter implements AutoCloseable {
     ensureStarted();
   }
 
+  /**
+   * Directs this writer's messages to the given sink instead of its channel, which is then never
+   * written to (though {@link #close()} still closes it).
+   *
+   * <p>With a sink, bodies are not compressed by this writer: the sink is given each uncompressed
+   * body with the codec to compress it with as it writes it.
+   *
+   * @param sink The sink, or null to write to the channel again.
+   * @throws IllegalStateException if the writer has already started.
+   */
+  public void setMessageSink(MessageSink sink) {
+    if (started) {
+      throw new IllegalStateException("The writer has already started writing to its output");
+    }
+    this.sink = sink;
+  }
+
   /** Writes the record batch currently loaded in this instance's VectorSchemaRoot. */
   public void writeBatch() throws IOException {
     ensureStarted();
     ensureDictionariesWritten(dictionaryProvider, dictionaryIdsUsed);
-    try (ArrowRecordBatch batch = unloader.getRecordBatch()) {
+    if (sink == null) {
+      try (ArrowRecordBatch batch = unloader.getRecordBatch()) {
+        writeRecordBatch(batch);
+      }
+    } else {
+      try (ArrowRecordBatch batch = sinkUnloader.getRecordBatch()) {
+        sink.writeRecordBatch(batch, option, codec);
+      }
+    }
+  }
+
+  /**
+   * Writes the given record batch as it is, rather than the contents of this instance's
+   * VectorSchemaRoot, after the schema and dictionaries as {@link #writeBatch()} does.
+   *
+   * <p>A subclass can override {@link #writeBatch()} to write batches it gets elsewhere, e.g.
+   * batches compressed in advance, or read from an IPC stream without being decompressed. The body
+   * is not compressed with this writer's codec: a compressed batch keeps its own codec, as in Arrow
+   * IPC each record batch says how it is compressed.
+   *
+   * @param batch The batch, which must match the schema (dictionary-encoded fields as their
+   *     indices). The caller keeps ownership of it.
+   */
+  protected void writeBatch(ArrowRecordBatch batch) throws IOException {
+    ensureStarted();
+    ensureDictionariesWritten(dictionaryProvider, dictionaryIdsUsed);
+    if (sink == null) {
       writeRecordBatch(batch);
+    } else {
+      sink.writeRecordBatch(batch, option, /*codec*/ null);
     }
   }
 
@@ -199,12 +297,21 @@ public abstract class ArrowWriter implements AutoCloseable {
     VectorSchemaRoot dictRoot =
         new VectorSchemaRoot(
             Collections.singletonList(vector.getField()), Collections.singletonList(vector), count);
+    // A sink compresses the body as it writes it.
     VectorUnloader unloader =
-        new VectorUnloader(dictRoot, /*includeNullCount*/ true, this.codec, /*alignBuffers*/ true);
+        new VectorUnloader(
+            dictRoot,
+            /*includeNullCount*/ true,
+            sink == null ? this.codec : null,
+            /*alignBuffers*/ true);
     ArrowRecordBatch batch = unloader.getRecordBatch();
     ArrowDictionaryBatch dictionaryBatch = new ArrowDictionaryBatch(id, batch, false);
     try {
-      writeDictionaryBatch(dictionaryBatch);
+      if (sink == null) {
+        writeDictionaryBatch(dictionaryBatch);
+      } else {
+        sink.writeDictionaryBatch(dictionaryBatch, option, codec);
+      }
     } finally {
       try {
         dictionaryBatch.close();
@@ -250,6 +357,10 @@ public abstract class ArrowWriter implements AutoCloseable {
   private void ensureStarted() throws IOException {
     if (!started) {
       started = true;
+      if (sink != null) {
+        sink.writeSchema(schema, option);
+        return;
+      }
       startInternal(out);
       // write the schema - for file formats this is duplicated in the footer, but matches
       // the streaming format
@@ -267,7 +378,9 @@ public abstract class ArrowWriter implements AutoCloseable {
   private void ensureEnded() throws IOException {
     if (!ended) {
       ended = true;
-      endInternal(out);
+      if (sink == null) {
+        endInternal(out);
+      }
     }
   }
 

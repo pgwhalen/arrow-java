@@ -187,39 +187,70 @@ client's or server's own allocator, and frees it as soon as gRPC has sent it.
 So compressing needs no memory from the writer's allocator, and holds on to
 nothing once the writer is done.
 
-Sending record batches as they are
-----------------------------------
+Sending messages from an ArrowWriter
+------------------------------------
 
-An application that already has its data as ``ArrowRecordBatch`` objects, for
-example batches compressed once and cached, or read from an IPC file, can send
-them without loading them into a ``VectorSchemaRoot``, which would decompress
-and compress them again. Start the stream with a ``Schema`` instead of a root,
-then pass each batch to ``putNext``:
+A stream can also be started with an ``ArrowWriter`` instead of a root. Each
+``putNext`` then calls the writer's ``writeBatch()`` and sends the messages it
+writes, instead of writing them to the writer's channel. The writer's
+``IpcOption`` applies as it does for a root: Flight compresses the root's
+contents and the dictionaries as it sends them.
 
 .. code-block:: Java
 
-    // Compress once, e.g. when the data is cached.
-    VectorUnloader unloader = new VectorUnloader(root, /*includeNullCount*/ true,
-        CompressionUtil.createCodec(IpcOption.DEFAULT.withCompression(CodecType.ZSTD)),
-        /*alignBuffers*/ true);
-    ArrowRecordBatch batch = unloader.getRecordBatch();
+    try (ArrowStreamWriter writer = new ArrowStreamWriter(root, dictionaries,
+        Channels.newChannel(OutputStream.nullOutputStream()),
+        IpcOption.DEFAULT.withCompression(CodecType.ZSTD))) {
+      listener.start(writer); // sends the schema
+      while (loadNextBatch(root)) {
+        listener.putNext();   // calls writer.writeBatch()
+      }
+      listener.completed();
+    }
 
-    // Serve it to any number of calls.
-    listener.start(root.getSchema(), dictionaries, IpcOption.DEFAULT);
-    listener.putNext(batch, /*metadata*/ null);
+This lets an application send record batches that it already has as
+``ArrowRecordBatch`` objects, for example batches compressed once and cached,
+or read from a compressed IPC file, without loading them into a
+``VectorSchemaRoot``, which would decompress them and compress them again. A
+subclass of ``ArrowWriter`` overrides ``writeBatch()`` to call the protected
+``writeBatch(ArrowRecordBatch)``, which writes a batch as it is. Combined with an
+``ArrowReader`` subclass that keeps each batch as it was read (by overriding
+``loadRecordBatch``), an IPC file can be served without being decompressed:
+
+.. code-block:: Java
+
+    class RawBatchReader extends ArrowStreamReader {
+      ArrowRecordBatch batch;
+      // ... constructors
+      @Override
+      protected void loadRecordBatch(ArrowRecordBatch batch) {
+        this.batch = batch; // keep it as it was read, instead of loading the root
+      }
+    }
+
+    class RawBatchWriter extends ArrowStreamWriter {
+      final RawBatchReader reader;
+      // ... constructor: super(reader.getVectorSchemaRoot(), reader, out, option)
+      @Override
+      public void writeBatch() throws IOException {
+        try (ArrowRecordBatch batch = reader.batch) {
+          writeBatch(batch); // as it is
+        }
+      }
+    }
+
+    listener.start(writer);
+    while (reader.loadNextBatch()) {
+      listener.putNext();
+    }
     listener.completed();
 
-Each batch is sent exactly as it is. If it is compressed, it is sent with its
-own codec, whatever codec the stream was started with (which applies to the
-dictionaries): in Arrow IPC, each record batch says how its body is compressed.
-The batch must match the stream's schema, with dictionary-encoded fields holding
-their indices; ``putNext`` checks its field nodes and buffers against the schema,
-but not its data.
-
-Flight treats the batch as it treats a root's contents: the application keeps
-ownership, and may close the batch, or send it again on another call, once
-``putNext`` returns. A stream started with a root may also send batches this
-way, between calls to ``putNext()``.
+A batch written as it is keeps its own codec, whatever codec the writer was
+given (which applies to the dictionaries): in Arrow IPC, each record batch says
+how its body is compressed. The batch must match the stream's schema, with
+dictionary-encoded fields holding their indices; Flight checks its field nodes
+and buffers against the schema, but not its data. Flight treats it as it treats
+a root's contents: the writer may close it once ``writeBatch`` returns.
 
 Enabling TLS
 ============
