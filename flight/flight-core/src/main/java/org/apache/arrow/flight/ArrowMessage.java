@@ -41,6 +41,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import org.apache.arrow.flight.grpc.AddWritableBuffer;
 import org.apache.arrow.flight.grpc.GetReadableBuffer;
 import org.apache.arrow.flight.impl.Flight.FlightData;
@@ -538,10 +539,9 @@ class ArrowMessage implements AutoCloseable {
    *
    * <ol>
    *   <li>A body written without zero-copy is referenced without taking a reference, so a stream
-   *       read (or, for a compressed body, created) after the writer has refilled its root silently
-   *       returns (or compresses) whatever is there by then. Zero-copy streams, and streams of a
-   *       compressed body, do hold references, so they leak the body if gRPC drops them without
-   *       closing them.
+   *       read after the writer has refilled its root silently returns (or compresses) whatever is
+   *       there by then. Zero-copy streams do hold references, so they leak the body if gRPC drops
+   *       them without closing them.
    *   <li>Serializing an uncompressed batch consumes the header buffer, so serializing it again
    *       sends an empty IPC header. (A compressed batch's header is built anew each time.)
    *   <li>The writer closes the message right after {@code onNext}, and refills its root, so when
@@ -598,28 +598,47 @@ class ArrowMessage implements AutoCloseable {
       return batchStream(message, bufs, metadata, /* retainBody */ tryZeroCopyWrite);
     }
 
-    // The body is compressed now, rather than in the constructor, because the writer closes the
-    // message right after onNext, but gRPC can call this later (a client call queues messages
-    // until it connects, and replays them on retry). A compressed body that the message owned would
-    // be freed by then, while the uncompressed body is still the writer's (a dictionary, for the
-    // whole call). It is compressed into Flight's own allocator, and only the stream refers to it.
-    final List<ArrowBuf> compressed = new ArrayList<>(bufs.size());
-    try {
-      for (ArrowBuf buf : bufs) {
-        // The codec closes its input.
-        buf.getReferenceManager().retain();
-        compressed.add(codec.compress(allocator, buf));
-      }
-      final ByteBuffer header = headerForCompressedBody.apply(compressed);
-      return batchStream(
-          MessageMetadataResult.create(header.slice(), header.remaining()),
-          compressed,
-          metadata,
-          /* retainBody */ true);
-    } finally {
-      // The stream holds its own references to the compressed body.
-      compressed.forEach(ArrowBuf::close);
-    }
+    // The body is compressed when gRPC first reads or drains the stream, rather than now, into
+    // Flight's own allocator: gRPC can drop a stream without closing it (a call that fails before
+    // it connects, or an in-process call once it is cancelled), and a stream that has not been read
+    // yet holds no compressed memory to leak. On the Netty transport, which drains a stream as
+    // soon as it is written, that is still within onNext. Until then the stream refers to the
+    // uncompressed body exactly as an uncompressed stream does, with references only for
+    // zero-copy. The app metadata is copied, as the message frees it once it is sent.
+    final ByteBuffer metadataCopy = metadata == null ? null : copy(metadata);
+    final List<ArrowBuf> retained = tryZeroCopyWrite ? bufs : ImmutableList.of();
+    retained.forEach(buf -> buf.getReferenceManager().retain());
+    final Runnable releaseRetained =
+        () -> retained.forEach(buf -> buf.getReferenceManager().release());
+    return new DeferredInputStream(
+        () -> {
+          final List<ArrowBuf> compressed = new ArrayList<>(bufs.size());
+          try {
+            for (ArrowBuf buf : bufs) {
+              // The codec closes its input.
+              buf.getReferenceManager().retain();
+              compressed.add(codec.compress(allocator, buf));
+            }
+            final ByteBuffer header = headerForCompressedBody.apply(compressed);
+            // The stream takes its own references to the compressed buffers, and releases them
+            // when gRPC closes it.
+            return batchStream(
+                MessageMetadataResult.create(header.slice(), header.remaining()),
+                compressed,
+                metadataCopy,
+                /* retainBody */ true);
+          } finally {
+            compressed.forEach(ArrowBuf::close);
+            releaseRetained.run();
+          }
+        },
+        /* onUnread */ releaseRetained);
+  }
+
+  private static ByteBuffer copy(ByteBuffer source) {
+    final byte[] bytes = new byte[source.remaining()];
+    source.duplicate().get(bytes);
+    return ByteBuffer.wrap(bytes);
   }
 
   /**
@@ -627,7 +646,7 @@ class ArrowMessage implements AutoCloseable {
    *
    * @param retainBody Whether the stream holds references to the body until gRPC closes it, as with
    *     zero-copy or for a compressed body, which only the stream refers to. Known issue, GH-0000:
-   *     such a stream leaks the body if gRPC drops it without closing it.
+   *     a zero-copy stream leaks the body if gRPC drops it without closing it.
    */
   private InputStream batchStream(
       MessageMetadataResult header,
@@ -709,6 +728,77 @@ class ArrowMessage implements AutoCloseable {
       return new DrainableByteBufInputStream(bb, tryZeroCopyWrite);
     } catch (Exception ex) {
       throw new RuntimeException("Unexpected IO Exception", ex);
+    }
+  }
+
+  /**
+   * A stream that is only created when it is first read or drained. If it is closed unread, {@code
+   * onUnread} runs instead.
+   */
+  private static final class DeferredInputStream extends InputStream implements Drainable {
+    private Supplier<InputStream> open;
+    private Runnable onUnread;
+    private InputStream stream;
+    private boolean closed;
+
+    DeferredInputStream(Supplier<InputStream> open, Runnable onUnread) {
+      this.open = open;
+      this.onUnread = onUnread;
+    }
+
+    private synchronized InputStream stream() throws IOException {
+      if (closed) {
+        throw new IOException("Stream is closed");
+      }
+      if (stream == null) {
+        if (open == null) {
+          throw new IOException("Stream could not be created");
+        }
+        final Supplier<InputStream> opening = open;
+        // Even if opening fails, it has run instead of onUnread.
+        open = null;
+        onUnread = null;
+        stream = opening.get();
+      }
+      return stream;
+    }
+
+    @Override
+    public int drainTo(OutputStream target) throws IOException {
+      return ((Drainable) stream()).drainTo(target);
+    }
+
+    @Override
+    public int read() throws IOException {
+      return stream().read();
+    }
+
+    @Override
+    public int read(byte[] b, int off, int len) throws IOException {
+      return stream().read(b, off, len);
+    }
+
+    @Override
+    public long skip(long n) throws IOException {
+      return stream().skip(n);
+    }
+
+    @Override
+    public int available() throws IOException {
+      return stream().available();
+    }
+
+    @Override
+    public synchronized void close() throws IOException {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      if (stream != null) {
+        stream.close();
+      } else if (onUnread != null) {
+        onUnread.run();
+      }
     }
   }
 
