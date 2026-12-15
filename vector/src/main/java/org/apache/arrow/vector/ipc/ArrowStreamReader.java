@@ -20,27 +20,19 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.channels.Channels;
 import java.nio.channels.ReadableByteChannel;
-import org.apache.arrow.flatbuf.MessageHeader;
-import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.memory.BufferAllocator;
-import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.compression.CompressionCodec;
-import org.apache.arrow.vector.ipc.message.ArrowDictionaryBatch;
-import org.apache.arrow.vector.ipc.message.ArrowRecordBatch;
 import org.apache.arrow.vector.ipc.message.MessageChannelReader;
-import org.apache.arrow.vector.ipc.message.MessageResult;
-import org.apache.arrow.vector.ipc.message.MessageSerializer;
-import org.apache.arrow.vector.types.MetadataVersion;
-import org.apache.arrow.vector.types.pojo.DictionaryEncoding;
 import org.apache.arrow.vector.types.pojo.Schema;
-import org.apache.arrow.vector.validate.MetadataV4UnionChecker;
 
-/** This class reads from an input stream and produces ArrowRecordBatches. */
+/**
+ * This class reads from an input stream and produces ArrowRecordBatches: an {@link ArrowReader}
+ * that loads the messages of an {@link ArrowStreamMessageInput}.
+ */
 public class ArrowStreamReader extends ArrowReader {
 
-  private MessageChannelReader messageReader;
-
-  private int loadedDictionaryCount;
+  // Reads the stream's messages; this reader loads them.
+  private final ArrowStreamMessageInput input;
 
   /**
    * Constructs a streaming reader using a MessageChannelReader. Non-blocking.
@@ -54,7 +46,7 @@ public class ArrowStreamReader extends ArrowReader {
       BufferAllocator allocator,
       CompressionCodec.Factory compressionFactory) {
     super(allocator, compressionFactory);
-    this.messageReader = messageReader;
+    this.input = new ArrowStreamMessageInput(messageReader, allocator);
   }
 
   /**
@@ -120,7 +112,7 @@ public class ArrowStreamReader extends ArrowReader {
    */
   @Override
   public long bytesRead() {
-    return messageReader.bytesRead();
+    return input.bytesRead();
   }
 
   /**
@@ -130,7 +122,7 @@ public class ArrowStreamReader extends ArrowReader {
    */
   @Override
   protected void closeReadSource() throws IOException {
-    messageReader.close();
+    input.close();
   }
 
   /**
@@ -139,59 +131,9 @@ public class ArrowStreamReader extends ArrowReader {
    * @return true if a batch was read, false on EOS
    * @throws IOException on error
    */
+  @Override
   public boolean loadNextBatch() throws IOException {
-    prepareLoadNextBatch();
-    MessageResult result = messageReader.readNext();
-
-    // Reached EOS
-    if (result == null) {
-      return false;
-    }
-
-    if (result.getMessage().headerType() == MessageHeader.RecordBatch) {
-      ArrowBuf bodyBuffer = result.getBodyBuffer();
-
-      // For zero-length batches, need an empty buffer to deserialize the batch
-      if (bodyBuffer == null) {
-        bodyBuffer = allocator.getEmpty();
-      }
-
-      ArrowRecordBatch batch =
-          MessageSerializer.deserializeRecordBatch(result.getMessage(), bodyBuffer);
-      loadRecordBatch(batch);
-      checkDictionaries();
-      return true;
-    } else if (result.getMessage().headerType() == MessageHeader.DictionaryBatch) {
-      // if it's dictionary message, read dictionary message out and continue to read unless get a
-      // batch or eos.
-      ArrowDictionaryBatch dictionaryBatch = readDictionary(result);
-      loadDictionary(dictionaryBatch);
-      loadedDictionaryCount++;
-      return loadNextBatch();
-    } else {
-      throw new IOException(
-          "Expected RecordBatch or DictionaryBatch but header was "
-              + result.getMessage().headerType());
-    }
-  }
-
-  /** When read a record batch, check whether its dictionaries are available. */
-  private void checkDictionaries() throws IOException {
-    // if all dictionaries are loaded, return.
-    if (loadedDictionaryCount == dictionaries.size()) {
-      return;
-    }
-    for (FieldVector vector : getVectorSchemaRoot().getFieldVectors()) {
-      DictionaryEncoding encoding = vector.getField().getDictionary();
-      if (encoding != null) {
-        // if the dictionaries it needs is not available and the vector is not all null, something
-        // was wrong.
-        if (!dictionaries.containsKey(encoding.getId())
-            && vector.getNullCount() < vector.getValueCount()) {
-          throw new IOException("The dictionary was not available, id was:" + encoding.getId());
-        }
-      }
-    }
+    return loadNextBatch(input);
   }
 
   /**
@@ -201,31 +143,6 @@ public class ArrowStreamReader extends ArrowReader {
    */
   @Override
   protected Schema readSchema() throws IOException {
-    MessageResult result = messageReader.readNext();
-
-    if (result == null) {
-      throw new IOException("Unexpected end of input. Missing schema.");
-    }
-
-    if (result.getMessage().headerType() != MessageHeader.Schema) {
-      throw new IOException("Expected schema but header was " + result.getMessage().headerType());
-    }
-
-    final Schema schema = MessageSerializer.deserializeSchema(result.getMessage());
-    MetadataV4UnionChecker.checkRead(
-        schema, MetadataVersion.fromFlatbufID(result.getMessage().version()));
-    return schema;
-  }
-
-  private ArrowDictionaryBatch readDictionary(MessageResult result) throws IOException {
-
-    ArrowBuf bodyBuffer = result.getBodyBuffer();
-
-    // For zero-length batches, need an empty buffer to deserialize the batch
-    if (bodyBuffer == null) {
-      bodyBuffer = allocator.getEmpty();
-    }
-
-    return MessageSerializer.deserializeDictionaryBatch(result.getMessage(), bodyBuffer);
+    return input.readSchema();
   }
 }

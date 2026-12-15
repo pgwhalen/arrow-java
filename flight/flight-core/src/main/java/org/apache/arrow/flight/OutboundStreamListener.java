@@ -19,6 +19,8 @@ package org.apache.arrow.flight;
 import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.dictionary.DictionaryProvider;
+import org.apache.arrow.vector.ipc.ArrowBatchWriter;
+import org.apache.arrow.vector.ipc.message.ArrowRecordBatch;
 import org.apache.arrow.vector.ipc.message.IpcOption;
 
 /** An interface for writing data to a peer, client or server. */
@@ -68,11 +70,47 @@ public interface OutboundStreamListener {
    * Start sending data, using the schema of the given {@link VectorSchemaRoot}.
    *
    * <p>This method must be called before all others, except {@link #putMetadata(ArrowBuf)}.
+   *
+   * <p>Record batch and dictionary batch bodies can be compressed by passing e.g. {@code
+   * IpcOption.DEFAULT.withCompression(CompressionUtil.CodecType.ZSTD)}.
    */
   void start(VectorSchemaRoot root, DictionaryProvider dictionaries, IpcOption option);
 
   /**
-   * Send the current contents of the associated {@link VectorSchemaRoot}.
+   * Start sending the messages that the given writer writes, rather than the contents of a {@link
+   * VectorSchemaRoot}: each {@link #putNext()} calls {@link ArrowBatchWriter#writeBatch()}, and
+   * sends what it writes.
+   *
+   * <p>This method must be called before all others, except {@link #putMetadata(ArrowBuf)}. It
+   * starts the writer with this listener as its {@link ArrowBatchWriter.MessageOutput}, which sends
+   * the schema, so the writer must not have been started. An {@link
+   * org.apache.arrow.vector.ipc.ArrowWriter}, which writes an IPC stream or file to a channel,
+   * cannot be used.
+   *
+   * <p>The writer's {@link IpcOption} applies as in {@link #start(VectorSchemaRoot,
+   * DictionaryProvider, IpcOption)}: if it requests compression, Flight compresses the root's
+   * contents and the dictionaries as it sends them. A subclass of {@link ArrowBatchWriter} can send
+   * other record batches, e.g. compressed in advance, cached, or read from an IPC stream without
+   * being decompressed, by overriding {@link ArrowBatchWriter#writeBatch()} to call {@link
+   * ArrowBatchWriter#writeBatch(ArrowRecordBatch)}, or {@code writeMessage}, which also takes
+   * dictionary batches, e.g. the messages of an IPC file read by an {@link
+   * org.apache.arrow.vector.ipc.ArrowBatchReader.MessageInput}. Such batches are sent as they are,
+   * with their own codec, and record batches are checked against the schema.
+   *
+   * <p>The application keeps ownership of the writer, and closes it once the stream is done (after
+   * {@link #completed()} or {@link #error(Throwable)}). Closing it sends nothing.
+   *
+   * @param writer The writer.
+   * @throws IllegalStateException if the writer is an ArrowWriter, or has already been started.
+   */
+  default void start(ArrowBatchWriter writer) {
+    throw new UnsupportedOperationException("Not yet implemented.");
+  }
+
+  /**
+   * Send the current contents of the associated {@link VectorSchemaRoot}, or, if the stream was
+   * started with an {@link ArrowBatchWriter}, what its {@link ArrowBatchWriter#writeBatch()}
+   * writes.
    *
    * <p>This will not necessarily block until the message is actually sent; it may buffer messages
    * in memory. Use {@link #isReady()} to check if there is backpressure and avoid excessive
@@ -82,10 +120,15 @@ public interface OutboundStreamListener {
 
   /**
    * Send the current contents of the associated {@link VectorSchemaRoot} alongside
-   * application-defined metadata.
+   * application-defined metadata, or, if the stream was started with an {@link ArrowBatchWriter},
+   * the record batch that its {@link ArrowBatchWriter#writeBatch()} writes.
    *
    * @param metadata The metadata to send. Ownership of the buffer is transferred to the Flight
    *     implementation.
+   * @throws IllegalStateException if the stream was started with a writer and {@link
+   *     ArrowBatchWriter#writeBatch()} wrote no record batch.
+   * @throws IllegalArgumentException if the stream was started with a writer and it wrote a record
+   *     batch, given as it is, that does not match the schema.
    */
   void putNext(ArrowBuf metadata);
 
