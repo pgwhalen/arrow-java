@@ -190,16 +190,17 @@ nothing once the writer is done.
 Sending messages from an ArrowWriter
 ------------------------------------
 
-A stream can also be started with an ``ArrowWriter`` instead of a root. Each
-``putNext`` then calls the writer's ``writeBatch()`` and sends the messages it
-writes, instead of writing them to the writer's channel. The writer's
-``IpcOption`` applies as it does for a root: Flight compresses the root's
-contents and the dictionaries as it sends them.
+A stream can also be started with an ``ArrowWriter`` constructed without a
+channel, instead of a root. Flight starts the writer with itself as the
+writer's ``MessageOutput``. Each ``putNext`` then calls the writer's
+``writeBatch()`` and sends the messages it writes. The writer's ``IpcOption``
+applies as it does for a root: Flight compresses the root's contents and the
+dictionaries as it sends them. The writer's ``bytesWritten()`` counts the bytes of
+the Flight messages sent.
 
 .. code-block:: Java
 
     try (ArrowStreamWriter writer = new ArrowStreamWriter(root, dictionaries,
-        Channels.newChannel(OutputStream.nullOutputStream()),
         IpcOption.DEFAULT.withCompression(CodecType.ZSTD))) {
       listener.start(writer); // sends the schema
       while (loadNextBatch(root)) {
@@ -230,7 +231,7 @@ subclass of ``ArrowWriter`` overrides ``writeBatch()`` to call the protected
 
     class RawBatchWriter extends ArrowStreamWriter {
       final RawBatchReader reader;
-      // ... constructor: super(reader.getVectorSchemaRoot(), reader, out, option)
+      // ... constructor: super(reader.getVectorSchemaRoot(), reader, option)
       @Override
       public void writeBatch() throws IOException {
         try (ArrowRecordBatch batch = reader.batch) {

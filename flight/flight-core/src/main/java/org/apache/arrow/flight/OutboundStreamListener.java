@@ -81,10 +81,13 @@ public interface OutboundStreamListener {
    * VectorSchemaRoot}: each {@link #putNext()} calls {@link ArrowWriter#writeBatch()}, and sends
    * what it writes.
    *
-   * <p>This method must be called before all others, except {@link #putMetadata(ArrowBuf)}. It
-   * directs the writer's messages to this listener (see {@link
-   * ArrowWriter#setMessageSink(ArrowWriter.MessageSink)}) and starts the writer, which sends the
-   * schema. The writer must not have been started. It then never writes to its own channel.
+   * <p>This method must be called before all others, except {@link #putMetadata(ArrowBuf)}. The
+   * writer must have been constructed without a channel (e.g. {@link
+   * org.apache.arrow.vector.ipc.ArrowStreamWriter#ArrowStreamWriter(VectorSchemaRoot,
+   * DictionaryProvider, IpcOption)}) and not started: this starts it with this listener as its
+   * {@link ArrowWriter.MessageOutput}, which sends the schema. Its {@link
+   * ArrowWriter#bytesWritten()} then counts the bytes of the Flight messages it has sent, once gRPC
+   * has serialized them.
    *
    * <p>The writer's {@link IpcOption} applies as in {@link #start(VectorSchemaRoot,
    * DictionaryProvider, IpcOption)}: if it requests compression, Flight compresses the root's
@@ -98,7 +101,7 @@ public interface OutboundStreamListener {
    * {@link #completed()} or {@link #error(Throwable)}). Closing it sends nothing.
    *
    * @param writer The writer.
-   * @throws IllegalStateException if the writer has already started.
+   * @throws IllegalStateException if the writer has a channel, or has already been started.
    */
   default void start(ArrowWriter writer) {
     throw new UnsupportedOperationException("Not yet implemented.");

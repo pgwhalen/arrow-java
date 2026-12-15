@@ -18,6 +18,7 @@ package org.apache.arrow.flight;
 
 import io.grpc.stub.CallStreamObserver;
 import java.io.IOException;
+import java.util.concurrent.atomic.AtomicLong;
 import org.apache.arrow.flight.grpc.StatusUtils;
 import org.apache.arrow.flight.impl.Flight;
 import org.apache.arrow.memory.ArrowBuf;
@@ -43,7 +44,7 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
   private CompressionCodec codec;
   // Null until started with a writer.
   private volatile ArrowWriter writer;
-  private final WriterSink writerSink = new WriterSink();
+  private final WriterOutput writerOutput = new WriterOutput();
   protected boolean tryZeroCopy = ArrowMessage.ENABLE_ZERO_COPY_WRITE;
 
   OutboundStreamListenerImpl(
@@ -91,11 +92,10 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
   @Override
   public void start(ArrowWriter writer) {
     Preconditions.checkNotNull(writer, "writer must be provided");
-    // Throws if the writer has already started, before anything is sent.
-    writer.setMessageSink(writerSink);
     try {
-      // Sends the schema. Dictionaries are sent by the writer with its first batch.
-      writer.start();
+      // Sends the schema; dictionaries are sent by the writer with its first batch. Throws if the
+      // writer has a channel or has already started, before anything is sent.
+      writer.start(writerOutput);
     } catch (IOException e) {
       throw CallStatus.INTERNAL
           .withCause(e)
@@ -121,7 +121,7 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
   public void putNext(ArrowBuf metadata) {
     final ArrowWriter writer = this.writer;
     if (writer != null) {
-      writerSink.writeBatch(writer, metadata);
+      writerOutput.writeBatch(writer, metadata);
       return;
     }
     if (unloader == null) {
@@ -140,6 +140,19 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
    */
   private void send(
       ArrowRecordBatch batch, ArrowBuf metadata, IpcOption option, CompressionCodec codec) {
+    send(/* bytesWritten */ null, batch, metadata, option, codec);
+  }
+
+  /**
+   * As {@link #send(ArrowRecordBatch, ArrowBuf, IpcOption, CompressionCodec)}, counting the bytes
+   * of the message in {@code bytesWritten} (if not null) once gRPC serializes it.
+   */
+  private void send(
+      AtomicLong bytesWritten,
+      ArrowRecordBatch batch,
+      ArrowBuf metadata,
+      IpcOption option,
+      CompressionCodec codec) {
     // close is a no-op if the message has been written to gRPC, otherwise frees the associated
     // buffers
     // in some code paths (e.g. if the call is cancelled), gRPC does not write the message, so we
@@ -147,7 +160,8 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
     // ourselves. Normally, writing the ArrowMessage will transfer ownership of the data to
     // gRPC/Netty.
     try (final ArrowMessage message =
-        new ArrowMessage(batch, metadata, tryZeroCopy, option, codec)) {
+        new ArrowMessage(batch, metadata, tryZeroCopy, option, codec)
+            .countSerializedBytes(bytesWritten)) {
       responseObserver.onNext(message);
     } catch (Exception e) {
       // This exception comes from ArrowMessage#close, not responseObserver#onNext.
@@ -186,7 +200,7 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
   }
 
   /**
-   * Sends the messages of a writer given to {@link #start(ArrowWriter)}.
+   * Receives the messages of a writer given to {@link #start(ArrowWriter)}.
    *
    * <p>They are sent exactly as the messages of a stream started with a root: the root's contents
    * and the dictionaries come uncompressed with the writer's codec, and are compressed as gRPC
@@ -194,13 +208,15 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
    * (see {@link ArrowWriter#writeBatch(ArrowRecordBatch)}) is sent like the root's contents, with
    * its body unchanged.
    */
-  private final class WriterSink implements ArrowWriter.MessageSink {
+  private final class WriterOutput implements ArrowWriter.MessageOutput {
     // Schema as sent, in which dictionary-encoded fields have their value type; batches given as
     // they are are checked against it. Null until the writer has started.
     private Schema messageSchema;
     // The metadata of the putNext() in progress, until a record batch takes it.
     private ArrowBuf pendingMetadata;
     private boolean batchWritten;
+    // The bytes of the Flight messages serialized so far, which gRPC may do on another thread.
+    private final AtomicLong bytesWritten = new AtomicLong();
 
     /** Have the writer write a batch, taking ownership of the metadata even if this throws. */
     void writeBatch(ArrowWriter writer, ArrowBuf metadata) {
@@ -227,9 +243,14 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
       }
     }
 
+    @Override
+    public long bytesWritten() {
+      return bytesWritten.get();
+    }
+
     private void sendAndClose(ArrowMessage message) {
-      try (message) {
-        responseObserver.onNext(message);
+      try (ArrowMessage counted = message.countSerializedBytes(bytesWritten)) {
+        responseObserver.onNext(counted);
       } catch (RuntimeException e) {
         throw e;
       } catch (Exception e) {
@@ -268,6 +289,7 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
       // its batch once this returns. Rebuilding it also lays the buffers out at 8-byte boundaries,
       // as Flight pads them on the wire, whatever the writer's batch says.
       send(
+          bytesWritten,
           new ArrowRecordBatch(
               batch.getLength(),
               batch.getNodes(),

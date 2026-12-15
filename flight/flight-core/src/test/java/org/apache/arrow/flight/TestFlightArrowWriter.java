@@ -28,7 +28,6 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.channels.Channels;
 import java.nio.channels.WritableByteChannel;
 import java.nio.charset.StandardCharsets;
@@ -119,10 +118,16 @@ public class TestFlightArrowWriter {
     private final RawBatchReader reader;
 
     /**
-     * Writes the reader's batches to {@code out}, unless the writer is given to Flight.
+     * A writer without a channel, e.g. for Flight.
      *
      * @param option Applies to the dictionaries, which the reader decompresses as it reads them.
      */
+    RawBatchWriter(RawBatchReader reader, IpcOption option) throws IOException {
+      super(reader.getVectorSchemaRoot(), reader, option);
+      this.reader = reader;
+    }
+
+    /** A writer of an IPC stream to {@code out}. */
     RawBatchWriter(RawBatchReader reader, IpcOption option, WritableByteChannel out)
         throws IOException {
       super(reader.getVectorSchemaRoot(), reader, out, option);
@@ -137,19 +142,22 @@ public class TestFlightArrowWriter {
     }
   }
 
-  /** Serves the IPC stream {@code ipc} on a Flight stream, without decompressing its batches. */
-  static void serve(
+  /**
+   * Serves the IPC stream {@code ipc} on a Flight stream, without decompressing its batches.
+   *
+   * @return The bytes the writer wrote.
+   */
+  static long serve(
       byte[] ipc, IpcOption option, BufferAllocator allocator, OutboundStreamListener listener)
       throws IOException {
     try (RawBatchReader reader = new RawBatchReader(new ByteArrayInputStream(ipc), allocator);
-        RawBatchWriter writer =
-            new RawBatchWriter(
-                reader, option, Channels.newChannel(OutputStream.nullOutputStream()))) {
+        RawBatchWriter writer = new RawBatchWriter(reader, option)) {
       listener.start(writer);
       while (reader.loadNextBatch()) {
         listener.putNext();
       }
       listener.completed();
+      return writer.bytesWritten();
     }
   }
 
@@ -312,6 +320,23 @@ public class TestFlightArrowWriter {
     assertEquals(BATCHES, batches);
   }
 
+  /**
+   * A writer given to Flight counts the bytes of the Flight messages it has sent: exactly what the
+   * client receives, compressed or not.
+   */
+  @ParameterizedTest
+  @MethodSource("codecs")
+  public void testBytesWritten(CodecType ipcCodec, CodecType writerCodec) throws Exception {
+    producer.serve(ipcStream(ipcCodec), option(writerCodec));
+    final long received = doGetRaw().stream().mapToLong(Flight.FlightData::getSerializedSize).sum();
+    assertEquals(received, producer.bytesWritten);
+
+    producer.serveRoot(option(writerCodec));
+    final long receivedFromRoot =
+        doGetRaw().stream().mapToLong(Flight.FlightData::getSerializedSize).sum();
+    assertEquals(receivedFromRoot, producer.bytesWritten);
+  }
+
   static Stream<CodecType> writerCodecs() {
     return Stream.of(CodecType.NO_COMPRESSION, CodecType.ZSTD, CodecType.LZ4_FRAME);
   }
@@ -370,10 +395,12 @@ public class TestFlightArrowWriter {
         VectorSchemaRoot root = VectorSchemaRoot.create(oneColumn, appAllocator);
         // Declares a single column, but writes the IPC stream's batches of two.
         MismatchedWriter mismatched = new MismatchedWriter(root, reader);
-        ArrowStreamWriter started =
+        ArrowStreamWriter withChannel =
             new ArrowStreamWriter(root, null, Channels.newChannel(new ByteArrayOutputStream()))) {
-      started.start();
-      assertThrows(IllegalStateException.class, () -> listener.start(started));
+      // A writer with a channel writes to it, not to Flight.
+      final IllegalStateException hasChannel =
+          assertThrows(IllegalStateException.class, () -> listener.start(withChannel));
+      assertTrue(hasChannel.getMessage().contains("channel"), hasChannel.getMessage());
 
       listener.start(mismatched);
       assertThrows(IllegalStateException.class, () -> listener.start(mismatched));
@@ -400,7 +427,7 @@ public class TestFlightArrowWriter {
     private final RawBatchReader reader;
 
     MismatchedWriter(VectorSchemaRoot root, RawBatchReader reader) {
-      super(root, null, Channels.newChannel(OutputStream.nullOutputStream()));
+      super(root, null, IpcOption.DEFAULT);
       this.reader = reader;
     }
 
@@ -529,6 +556,8 @@ public class TestFlightArrowWriter {
     private byte[] ipc; // null: serve a root
     private IpcOption option;
     volatile FlightDescriptor putDescriptor;
+    // What the writer of the last DoGet reported.
+    volatile long bytesWritten;
     volatile long putRows;
 
     void serve(byte[] ipc, IpcOption option) {
@@ -545,24 +574,20 @@ public class TestFlightArrowWriter {
     public void getStream(CallContext context, Ticket ticket, ServerStreamListener listener) {
       try {
         if (ipc != null) {
-          TestFlightArrowWriter.serve(ipc, option, allocator, listener);
+          bytesWritten = TestFlightArrowWriter.serve(ipc, option, allocator, listener);
           return;
         }
         // A root the application refills, written by a plain ArrowStreamWriter.
         try (VectorSchemaRoot root = VectorSchemaRoot.create(SCHEMA, allocator);
             DictionaryProvider.MapDictionaryProvider dictionaries = dictionaries(allocator);
-            ArrowStreamWriter writer =
-                new ArrowStreamWriter(
-                    root,
-                    dictionaries,
-                    Channels.newChannel(OutputStream.nullOutputStream()),
-                    option)) {
+            ArrowStreamWriter writer = new ArrowStreamWriter(root, dictionaries, option)) {
           listener.start(writer);
           for (int b = 0; b < BATCHES; b++) {
             fill(root, b);
             listener.putNext();
           }
           listener.completed();
+          bytesWritten = writer.bytesWritten();
         }
       } catch (IOException e) {
         listener.error(e);
@@ -573,9 +598,7 @@ public class TestFlightArrowWriter {
     @Override
     public void doExchange(CallContext context, FlightStream reader, ServerStreamListener writer) {
       try (RawBatchReader ipcReader = new RawBatchReader(new ByteArrayInputStream(ipc), allocator);
-          RawBatchWriter ipcWriter =
-              new RawBatchWriter(
-                  ipcReader, option, Channels.newChannel(OutputStream.nullOutputStream()))) {
+          RawBatchWriter ipcWriter = new RawBatchWriter(ipcReader, option)) {
         writer.start(ipcWriter);
         for (int batch = 0; ipcReader.loadNextBatch(); batch++) {
           final ArrowBuf metadata = allocator.buffer(4);

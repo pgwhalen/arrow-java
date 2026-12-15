@@ -35,11 +35,14 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import org.apache.arrow.flight.grpc.AddWritableBuffer;
 import org.apache.arrow.flight.grpc.GetReadableBuffer;
@@ -155,6 +158,9 @@ class ArrowMessage implements AutoCloseable {
   // cannot be serialized up front.
   private final Function<List<ArrowBuf>, ByteBuffer> headerForCompressedBody;
   private final boolean tryZeroCopyWrite;
+  // Counts the bytes of this message the first time it is serialized; null if not counted.
+  private AtomicLong serializedBytes;
+  private final AtomicBoolean counted = new AtomicBoolean();
 
   public ArrowMessage(FlightDescriptor descriptor, Schema schema, IpcOption option) {
     this.writeOption = option;
@@ -294,6 +300,32 @@ class ArrowMessage implements AutoCloseable {
     this.codec = null;
     this.headerForCompressedBody = null;
     this.tryZeroCopyWrite = false;
+  }
+
+  /**
+   * Count the bytes of this message in {@code counter} the first time gRPC serializes it (a retried
+   * client call serializes it again).
+   *
+   * @param counter The counter, or null not to count.
+   * @return this
+   */
+  ArrowMessage countSerializedBytes(AtomicLong counter) {
+    this.serializedBytes = counter;
+    return this;
+  }
+
+  /** Serialize the message for gRPC, counting its bytes if requested. */
+  private InputStream serialize(BufferAllocator allocator) {
+    final InputStream stream = asInputStream(allocator);
+    if (serializedBytes != null && counted.compareAndSet(false, true)) {
+      try {
+        // Both kinds of stream that asInputStream returns know their length.
+        serializedBytes.addAndGet(stream.available());
+      } catch (IOException e) {
+        throw new UncheckedIOException(e);
+      }
+    }
+    return stream;
   }
 
   private static boolean compresses(CompressionCodec codec) {
@@ -797,7 +829,7 @@ class ArrowMessage implements AutoCloseable {
 
     @Override
     public InputStream stream(ArrowMessage value) {
-      return value.asInputStream(allocator);
+      return value.serialize(allocator);
     }
 
     @Override

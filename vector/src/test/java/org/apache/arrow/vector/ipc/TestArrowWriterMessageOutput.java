@@ -30,7 +30,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.Optional;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -51,9 +50,10 @@ import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
 
 /**
- * An {@link ArrowWriter} with a {@link ArrowWriter.MessageSink} writes its messages to the sink.
+ * An {@link ArrowWriter} constructed without a channel writes its messages to the {@link
+ * ArrowWriter.MessageOutput} it is started with.
  */
-public class TestArrowWriterMessageSink extends BaseFileTest {
+public class TestArrowWriterMessageOutput extends BaseFileTest {
 
   private static final DictionaryEncoding ENCODING =
       new DictionaryEncoding(1L, false, new ArrowType.Int(32, true));
@@ -67,7 +67,7 @@ public class TestArrowWriterMessageSink extends BaseFileTest {
                   Collections.emptyList())));
 
   /** Records what it is given. */
-  private static final class RecordingSink implements ArrowWriter.MessageSink {
+  private static final class RecordingOutput implements ArrowWriter.MessageOutput {
     final List<String> messages = new ArrayList<>();
     Schema schema;
     CompressionCodec dictionaryCodec;
@@ -96,26 +96,31 @@ public class TestArrowWriterMessageSink extends BaseFileTest {
       batchCodecs.add(codec);
       batchCompression.add(batch.getBodyCompression().getCodec());
     }
+
+    @Override
+    public long bytesWritten() {
+      return 10L * messages.size();
+    }
   }
 
   @Test
-  public void testSinkGetsUncompressedBodiesAndCodec() throws Exception {
-    final ByteArrayOutputStream out = new ByteArrayOutputStream();
-    final RecordingSink sink = new RecordingSink();
+  public void testOutputGetsUncompressedBodiesAndCodec() throws Exception {
+    final RecordingOutput output = new RecordingOutput();
     try (VectorSchemaRoot root = VectorSchemaRoot.create(SCHEMA, allocator);
         DictionaryProvider.MapDictionaryProvider provider = dictionaries();
         ArrowStreamWriter writer =
             new ArrowStreamWriter(
                 root,
                 provider,
-                Channels.newChannel(out),
                 IpcOption.DEFAULT.withCompression(CodecType.ZSTD),
-                TestArrowWriterCompressionOption.IDENTITY_FACTORY,
-                CodecType.ZSTD,
-                Optional.empty())) {
-      writer.setMessageSink(sink);
-      writer.start();
-      assertThrows(IllegalStateException.class, () -> writer.setMessageSink(null));
+                TestArrowWriterCompressionOption.IDENTITY_FACTORY)) {
+      assertEquals(0, writer.bytesWritten());
+      // Not started with an output, it has nowhere to write.
+      assertThrows(IllegalStateException.class, writer::start);
+      assertThrows(IllegalStateException.class, writer::writeBatch);
+
+      writer.start(output);
+      assertThrows(IllegalStateException.class, () -> writer.start(new RecordingOutput()));
       fill(root);
       writer.writeBatch();
       try (ArrowRecordBatch asIs = new ArrowRecordBatch(0, List.of(), List.of())) {
@@ -123,21 +128,42 @@ public class TestArrowWriterMessageSink extends BaseFileTest {
         writer.writeBatch(asIs);
       }
       writer.end();
+      // As the output counts.
+      assertEquals(40, writer.bytesWritten());
     }
-    assertEquals(Arrays.asList("schema", "dictionary", "batch", "batch"), sink.messages);
+    // No framing: end() writes nothing.
+    assertEquals(Arrays.asList("schema", "dictionary", "batch", "batch"), output.messages);
     // In message format: the dictionary-encoded field has the dictionary's value type.
-    assertEquals(new ArrowType.Utf8(), sink.schema.getFields().get(1).getType());
-    assertEquals(CodecType.ZSTD, sink.dictionaryCodec.getCodecType());
-    assertEquals(CodecType.ZSTD, sink.batchCodecs.get(0).getCodecType());
+    assertEquals(new ArrowType.Utf8(), output.schema.getFields().get(1).getType());
+    assertEquals(CodecType.ZSTD, output.dictionaryCodec.getCodecType());
+    assertEquals(CodecType.ZSTD, output.batchCodecs.get(0).getCodecType());
     assertEquals(
         NoCompressionCodec.DEFAULT_BODY_COMPRESSION.getCodec(),
-        (byte) sink.batchCompression.get(0));
-    assertNull(sink.batchCodecs.get(1));
-    // Nothing, not even the end of the stream, is written to the channel.
-    assertEquals(0, out.size());
+        (byte) output.batchCompression.get(0));
+    assertNull(output.batchCodecs.get(1));
   }
 
-  /** Without a sink, a batch given as it is is written to the channel. */
+  /** A writer without a channel can be closed without being started. */
+  @Test
+  public void testCloseUnstarted() throws Exception {
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(SCHEMA, allocator);
+        DictionaryProvider.MapDictionaryProvider provider = dictionaries()) {
+      new ArrowStreamWriter(root, provider, IpcOption.DEFAULT).close();
+    }
+  }
+
+  /** A writer with a channel writes to it, and cannot be started with an output. */
+  @Test
+  public void testChannelWriterRejectsOutput() throws Exception {
+    final Schema schema = new Schema(Collections.singletonList(SCHEMA.getFields().get(0)));
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator);
+        ArrowStreamWriter writer =
+            new ArrowStreamWriter(root, null, Channels.newChannel(new ByteArrayOutputStream()))) {
+      assertThrows(IllegalStateException.class, () -> writer.start(new RecordingOutput()));
+    }
+  }
+
+  /** With a channel, a batch given as it is is written to the channel. */
   @Test
   public void testWriteBatchAsIsToChannel() throws Exception {
     final ByteArrayOutputStream out = new ByteArrayOutputStream();

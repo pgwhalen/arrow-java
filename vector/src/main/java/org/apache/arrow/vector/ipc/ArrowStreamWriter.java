@@ -77,6 +77,32 @@ public class ArrowStreamWriter extends ArrowWriter {
   }
 
   /**
+   * Construct an ArrowStreamWriter without a channel. It is started with {@link
+   * #start(MessageOutput)}, e.g. by Arrow Flight, and writes its messages to that output, without
+   * the stream's framing.
+   *
+   * @param root Existing VectorSchemaRoot with vectors to be written.
+   * @param provider DictionaryProvider for any vectors that are dictionary encoded. (Optional, can
+   *     be null)
+   * @param option IPC write options; any codec is given to the output, which compresses with it.
+   */
+  public ArrowStreamWriter(VectorSchemaRoot root, DictionaryProvider provider, IpcOption option) {
+    super(root, provider, option);
+  }
+
+  /**
+   * As {@link #ArrowStreamWriter(VectorSchemaRoot, DictionaryProvider, IpcOption)}, creating the
+   * codec of {@code option} with the given factory.
+   */
+  public ArrowStreamWriter(
+      VectorSchemaRoot root,
+      DictionaryProvider provider,
+      IpcOption option,
+      CompressionCodec.Factory compressionFactory) {
+    super(root, provider, option, compressionFactory);
+  }
+
+  /**
    * Construct an ArrowStreamWriter with compression enabled.
    *
    * @param root Existing VectorSchemaRoot with vectors to be written.
