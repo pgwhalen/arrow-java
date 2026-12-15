@@ -515,7 +515,6 @@ public class FlightClient implements AutoCloseable {
       Preconditions.checkNotNull(getResult, "getResult must be provided");
       this.isCancelled = isCancelled;
       this.getResult = getResult;
-      this.unloader = null;
     }
 
     @Override

@@ -17,77 +17,23 @@
 package org.apache.arrow.flight;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.function.Consumer;
 import java.util.stream.Collectors;
-import org.apache.arrow.flight.impl.Flight;
 import org.apache.arrow.util.AutoCloseables;
-import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.VectorUnloader;
-import org.apache.arrow.vector.compression.CompressionCodec;
-import org.apache.arrow.vector.dictionary.Dictionary;
 import org.apache.arrow.vector.dictionary.DictionaryProvider;
-import org.apache.arrow.vector.ipc.message.ArrowDictionaryBatch;
-import org.apache.arrow.vector.ipc.message.IpcOption;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.arrow.vector.util.DictionaryUtility;
-import org.apache.arrow.vector.validate.MetadataV4UnionChecker;
 
 /** Utilities to work with dictionaries in Flight. */
 final class DictionaryUtils {
 
   private DictionaryUtils() {
     throw new UnsupportedOperationException("Do not instantiate this class.");
-  }
-
-  /**
-   * Generate all the necessary Flight messages to send a schema and associated dictionaries.
-   *
-   * @param codec the codec used to compress dictionary batch bodies as they are serialized.
-   * @throws Exception if there was an error closing {@link ArrowMessage} objects. This is not
-   *     generally expected.
-   */
-  static Schema generateSchemaMessages(
-      final Schema originalSchema,
-      final FlightDescriptor descriptor,
-      final DictionaryProvider provider,
-      final IpcOption option,
-      final CompressionCodec codec,
-      final Consumer<ArrowMessage> messageCallback)
-      throws Exception {
-    final Set<Long> dictionaryIds = new HashSet<>();
-    final Schema schema = generateSchema(originalSchema, provider, dictionaryIds);
-    MetadataV4UnionChecker.checkForUnion(schema.getFields().iterator(), option.metadataVersion);
-    // Send the schema message
-    final Flight.FlightDescriptor protoDescriptor =
-        descriptor == null ? null : descriptor.toProtocol();
-    try (final ArrowMessage message = new ArrowMessage(protoDescriptor, schema, option)) {
-      messageCallback.accept(message);
-    }
-    // Create and write dictionary batches
-    for (Long id : dictionaryIds) {
-      final Dictionary dictionary = provider.lookup(id);
-      final FieldVector vector = dictionary.getVector();
-      final int count = vector.getValueCount();
-      // Do NOT close this root, as it does not actually own the vector.
-      final VectorSchemaRoot dictRoot =
-          new VectorSchemaRoot(
-              Collections.singletonList(vector.getField()),
-              Collections.singletonList(vector),
-              count);
-      final VectorUnloader unloader = newUnloader(dictRoot);
-      try (final ArrowDictionaryBatch dictionaryBatch =
-              new ArrowDictionaryBatch(id, unloader.getRecordBatch());
-          final ArrowMessage message = new ArrowMessage(dictionaryBatch, option, codec)) {
-        messageCallback.accept(message);
-      }
-    }
-    return schema;
   }
 
   /**
