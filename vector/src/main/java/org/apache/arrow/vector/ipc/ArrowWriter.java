@@ -200,6 +200,11 @@ public abstract class ArrowWriter extends ArrowBatchWriter {
   }
 
   @Override
+  void writeDictionaryAsIs(ArrowDictionaryBatch batch) throws IOException {
+    writeDictionaryBatch(batch);
+  }
+
+  @Override
   void writeBatchAsIs(ArrowRecordBatch batch) throws IOException {
     writeRecordBatch(batch);
   }

@@ -227,7 +227,8 @@ abstract class OutboundStreamListenerImpl implements OutboundStreamListener {
     @Override
     public void writeDictionaryBatch(
         ArrowDictionaryBatch batch, IpcOption option, CompressionCodec codec) {
-      // The message holds its own references to the dictionary's buffers.
+      // The message holds its own references to the dictionary's buffers. Without a codec, the
+      // body is sent as it is (e.g. a dictionary batch read from an IPC file).
       send(new ArrowMessage(batch, option, codec));
     }
 

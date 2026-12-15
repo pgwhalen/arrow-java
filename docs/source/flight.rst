@@ -212,44 +212,49 @@ compresses the root's contents and the dictionaries as it sends them.
 
 This lets an application send record batches that it already has as
 ``ArrowRecordBatch`` objects, for example batches compressed once and cached,
-or read from a compressed IPC file, without loading them into a
-``VectorSchemaRoot``, which would decompress them and compress them again. A
-subclass of ``ArrowBatchWriter`` overrides ``writeBatch()`` to call the protected
-``writeBatch(ArrowRecordBatch)``, which writes a batch as it is. Combined with an
-``ArrowReader`` subclass that keeps each batch as it was read (by overriding
-``loadRecordBatch``), an IPC file can be served without being decompressed:
+without loading them into a ``VectorSchemaRoot``, which would decompress them
+and compress them again. A subclass of ``ArrowBatchWriter`` overrides
+``writeBatch()`` to call the protected ``writeBatch(ArrowRecordBatch)``, which
+writes a batch as it is.
+
+The messages of an IPC file or stream can be passed on the same way, without
+decompressing anything. ``ArrowFileMessageInput`` and ``ArrowStreamMessageInput``
+read the messages of the two IPC formats as they are: they are the
+deserializing half of ``ArrowFileReader`` and ``ArrowStreamReader``, and
+``ArrowBatchReader`` loads the messages of any such input into a root. An
+``ArrowBatchWriter`` constructed with the input's schema writes each message as
+it is with the protected ``writeMessage``, dictionaries included:
 
 .. code-block:: Java
 
-    class RawBatchReader extends ArrowStreamReader {
-      ArrowRecordBatch batch;
-      // ... constructors
-      @Override
-      protected void loadRecordBatch(ArrowRecordBatch batch) {
-        this.batch = batch; // keep it as it was read, instead of loading the root
-      }
-    }
+    class MessageInputWriter extends ArrowBatchWriter {
+      final ArrowBatchReader.MessageInput input;
+      // ... constructor: super(input.readSchema(), IpcOption.DEFAULT)
 
-    class RawBatchWriter extends ArrowBatchWriter {
-      final RawBatchReader reader;
-      // ... constructor: super(reader.getVectorSchemaRoot(), reader, option)
+      /** Reads ahead to the next record batch, and any dictionary batches before it. */
+      boolean hasNextBatch() throws IOException { ... }
+
       @Override
       public void writeBatch() throws IOException {
-        try (ArrowRecordBatch batch = reader.batch) {
-          writeBatch(batch); // as it is
+        for (ArrowMessage message : next) { // read by hasNextBatch()
+          writeMessage(message);             // as it is
         }
+        // ... close them
       }
     }
 
-    listener.start(writer);
-    while (reader.loadNextBatch()) {
-      listener.putNext();
+    try (MessageInputWriter writer = new MessageInputWriter(
+        new ArrowFileMessageInput(channel, allocator))) {
+      listener.start(writer);
+      while (writer.hasNextBatch()) {
+        listener.putNext();
+      }
+      listener.completed();
     }
-    listener.completed();
 
 A batch written as it is keeps its own codec, whatever codec the writer was
-given (which applies to the dictionaries): in Arrow IPC, each record batch says
-how its body is compressed. The batch must match the stream's schema, with
+given: in Arrow IPC, each record batch and dictionary batch says how its body is
+compressed. A record batch must match the stream's schema, with
 dictionary-encoded fields holding their indices; Flight checks its field nodes
 and buffers against the schema, but not its data. Flight treats it as it treats
 a root's contents: the writer may close it once ``writeBatch`` returns.

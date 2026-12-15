@@ -92,8 +92,10 @@ public interface OutboundStreamListener {
    * contents and the dictionaries as it sends them. A subclass of {@link ArrowBatchWriter} can send
    * other record batches, e.g. compressed in advance, cached, or read from an IPC stream without
    * being decompressed, by overriding {@link ArrowBatchWriter#writeBatch()} to call {@link
-   * ArrowBatchWriter#writeBatch(ArrowRecordBatch)}. Such batches are sent as they are, with their
-   * own codec, and are checked against the schema.
+   * ArrowBatchWriter#writeBatch(ArrowRecordBatch)}, or {@code writeMessage}, which also takes
+   * dictionary batches, e.g. the messages of an IPC file read by an {@link
+   * org.apache.arrow.vector.ipc.ArrowBatchReader.MessageInput}. Such batches are sent as they are,
+   * with their own codec, and record batches are checked against the schema.
    *
    * <p>The application keeps ownership of the writer, and closes it once the stream is done (after
    * {@link #completed()} or {@link #error(Throwable)}). Closing it sends nothing.

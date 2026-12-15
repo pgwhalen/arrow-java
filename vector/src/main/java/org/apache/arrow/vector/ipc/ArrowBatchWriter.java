@@ -33,9 +33,11 @@ import org.apache.arrow.vector.VectorUnloader;
 import org.apache.arrow.vector.compare.VectorEqualsVisitor;
 import org.apache.arrow.vector.compression.CompressionCodec;
 import org.apache.arrow.vector.compression.CompressionUtil;
+import org.apache.arrow.vector.compression.NoCompressionCodec;
 import org.apache.arrow.vector.dictionary.Dictionary;
 import org.apache.arrow.vector.dictionary.DictionaryProvider;
 import org.apache.arrow.vector.ipc.message.ArrowDictionaryBatch;
+import org.apache.arrow.vector.ipc.message.ArrowMessage;
 import org.apache.arrow.vector.ipc.message.ArrowRecordBatch;
 import org.apache.arrow.vector.ipc.message.IpcOption;
 import org.apache.arrow.vector.types.pojo.Field;
@@ -53,8 +55,10 @@ import org.apache.arrow.vector.validate.MetadataV4UnionChecker;
  * stream or file to a channel.
  *
  * <p>A subclass can write record batches from elsewhere than the root, e.g. batches compressed in
- * advance or read from an IPC stream without being decompressed, by overriding {@link
- * #writeBatch()} to call {@link #writeBatch(ArrowRecordBatch)}.
+ * advance, by overriding {@link #writeBatch()} to call {@link #writeBatch(ArrowRecordBatch)}. A
+ * subclass constructed with only a schema, and no root, can write the messages of an {@link
+ * ArrowBatchReader.MessageInput} as they are, dictionaries included, with {@link
+ * #writeMessage(ArrowMessage)}: e.g. those of an IPC file, without decompressing them.
  */
 public class ArrowBatchWriter implements AutoCloseable {
 
@@ -79,10 +83,11 @@ public class ArrowBatchWriter implements AutoCloseable {
     /**
      * Writes a dictionary batch.
      *
-     * @param batch The dictionary batch, uncompressed.
+     * @param batch The dictionary batch. Its body is uncompressed if {@code codec} is not null.
      * @param option The writer's IPC options.
      * @param codec The codec to compress the body with as it is serialized (which may be for {@code
-     *     NO_COMPRESSION}).
+     *     NO_COMPRESSION}); null to serialize the body as it is, which may already be compressed
+     *     (see {@link ArrowBatchWriter#writeMessage(ArrowMessage)}).
      */
     void writeDictionaryBatch(ArrowDictionaryBatch batch, IpcOption option, CompressionCodec codec)
         throws IOException;
@@ -107,6 +112,7 @@ public class ArrowBatchWriter implements AutoCloseable {
 
   final CompressionCodec codec;
   // Unloads the root compressing it, for a writer that serializes its own messages (ArrowWriter).
+  // The unloaders are null if the writer has no root.
   final VectorUnloader compressingUnloader;
   // Unloads the root without compressing it: an output compresses as it serializes.
   private final VectorUnloader unloader;
@@ -145,6 +151,28 @@ public class ArrowBatchWriter implements AutoCloseable {
       IpcOption option,
       CompressionCodec.Factory compressionFactory) {
     this(root, provider, option, compressionFactory, option.codecType, option.compressionLevel);
+  }
+
+  /**
+   * A writer without a root, for a subclass that writes messages it gets elsewhere, as they are,
+   * e.g. those an {@link ArrowBatchReader.MessageInput} reads: {@link #writeBatch()} must be
+   * overridden to call {@link #writeMessage(ArrowMessage)} or {@link
+   * #writeBatch(ArrowRecordBatch)}. It writes no dictionaries of its own, so the messages must
+   * include them.
+   *
+   * @param messageSchema The schema, in message format (dictionary-encoded fields have the type of
+   *     their dictionary values), as {@link ArrowBatchReader.MessageInput#readSchema()} returns it.
+   * @param option IPC write options. Its codec is not used, since messages are written as they are.
+   */
+  protected ArrowBatchWriter(Schema messageSchema, IpcOption option) {
+    this.option = option;
+    this.dictionaryProvider = null;
+    this.codec = NoCompressionCodec.INSTANCE;
+    this.compressingUnloader = null;
+    this.unloader = null;
+    MetadataV4UnionChecker.checkForUnion(
+        messageSchema.getFields().iterator(), option.metadataVersion);
+    this.schema = messageSchema;
   }
 
   /**
@@ -237,9 +265,13 @@ public class ArrowBatchWriter implements AutoCloseable {
    * Writes the record batch currently loaded in this instance's VectorSchemaRoot, after any
    * dictionaries not written yet.
    *
-   * @throws IllegalStateException if the writer has not been started.
+   * @throws IllegalStateException if the writer has not been started, or has no root.
    */
   public void writeBatch() throws IOException {
+    if (unloader == null) {
+      throw new IllegalStateException(
+          "This writer has no root: its subclass must override writeBatch() to write messages");
+    }
     ensureStarted();
     ensureDictionariesWritten(dictionaryProvider, dictionaryIdsUsed);
     writeRootBatch();
@@ -251,9 +283,9 @@ public class ArrowBatchWriter implements AutoCloseable {
    *
    * <p>A subclass can override {@link #writeBatch()} to write batches it gets elsewhere, e.g.
    * batches compressed in advance, or read from an IPC stream without being decompressed (see
-   * {@link ArrowReader#loadRecordBatch(ArrowRecordBatch)}). The body is not compressed with this
-   * writer's codec: a compressed batch keeps its own codec, as in Arrow IPC each record batch says
-   * how it is compressed.
+   * {@link #writeMessage(ArrowMessage)}). The body is not compressed with this writer's codec: a
+   * compressed batch keeps its own codec, as in Arrow IPC each record batch says how it is
+   * compressed.
    *
    * @param batch The batch, which must match the schema (dictionary-encoded fields as their
    *     indices). The caller keeps ownership of it.
@@ -262,6 +294,26 @@ public class ArrowBatchWriter implements AutoCloseable {
     ensureStarted();
     ensureDictionariesWritten(dictionaryProvider, dictionaryIdsUsed);
     writeBatchAsIs(batch);
+  }
+
+  /**
+   * Writes the given message as it is: a record batch as {@link #writeBatch(ArrowRecordBatch)}
+   * does, or a dictionary batch, which keeps its own codec. Together with an {@link
+   * ArrowBatchReader.MessageInput}, it passes the messages of e.g. an IPC file on without
+   * decompressing them, dictionaries included.
+   *
+   * @param message An {@link ArrowRecordBatch} or {@link ArrowDictionaryBatch} matching the schema.
+   *     The caller keeps ownership of it.
+   */
+  protected void writeMessage(ArrowMessage message) throws IOException {
+    if (message instanceof ArrowRecordBatch) {
+      writeBatch((ArrowRecordBatch) message);
+    } else if (message instanceof ArrowDictionaryBatch) {
+      ensureStarted();
+      writeDictionaryAsIs((ArrowDictionaryBatch) message);
+    } else {
+      throw new IllegalArgumentException("Not a record or dictionary batch: " + message);
+    }
   }
 
   /**
@@ -354,6 +406,11 @@ public class ArrowBatchWriter implements AutoCloseable {
     try (ArrowRecordBatch batch = unloader.getRecordBatch()) {
       output.writeRecordBatch(batch, option, codec);
     }
+  }
+
+  /** Writes a dictionary batch given by the application, as it is. */
+  void writeDictionaryAsIs(ArrowDictionaryBatch batch) throws IOException {
+    output.writeDictionaryBatch(batch, option, /*codec*/ null);
   }
 
   /** Writes a batch given by the application, as it is. */
