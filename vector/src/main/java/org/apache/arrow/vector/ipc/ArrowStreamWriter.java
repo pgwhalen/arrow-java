@@ -20,25 +20,16 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.channels.Channels;
 import java.nio.channels.WritableByteChannel;
-import java.util.HashMap;
-import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
-import org.apache.arrow.util.AutoCloseables;
-import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
-import org.apache.arrow.vector.compare.VectorEqualsVisitor;
 import org.apache.arrow.vector.compression.CompressionCodec;
 import org.apache.arrow.vector.compression.CompressionUtil;
-import org.apache.arrow.vector.dictionary.Dictionary;
 import org.apache.arrow.vector.dictionary.DictionaryProvider;
 import org.apache.arrow.vector.ipc.message.IpcOption;
 import org.apache.arrow.vector.ipc.message.MessageSerializer;
 
 /** Writer for the Arrow stream format to send ArrowRecordBatches over a WriteChannel. */
 public class ArrowStreamWriter extends ArrowWriter {
-  private final Map<Long, FieldVector> previousDictionaries = new HashMap<>();
-
   /**
    * Construct an ArrowStreamWriter with an optional DictionaryProvider for the OutputStream.
    *
@@ -74,32 +65,6 @@ public class ArrowStreamWriter extends ArrowWriter {
       WritableByteChannel out,
       IpcOption option) {
     super(root, provider, out, option);
-  }
-
-  /**
-   * Construct an ArrowStreamWriter without a channel. It is started with {@link
-   * #start(MessageOutput)}, e.g. by Arrow Flight, and writes its messages to that output, without
-   * the stream's framing.
-   *
-   * @param root Existing VectorSchemaRoot with vectors to be written.
-   * @param provider DictionaryProvider for any vectors that are dictionary encoded. (Optional, can
-   *     be null)
-   * @param option IPC write options; any codec is given to the output, which compresses with it.
-   */
-  public ArrowStreamWriter(VectorSchemaRoot root, DictionaryProvider provider, IpcOption option) {
-    super(root, provider, option);
-  }
-
-  /**
-   * As {@link #ArrowStreamWriter(VectorSchemaRoot, DictionaryProvider, IpcOption)}, creating the
-   * codec of {@code option} with the given factory.
-   */
-  public ArrowStreamWriter(
-      VectorSchemaRoot root,
-      DictionaryProvider provider,
-      IpcOption option,
-      CompressionCodec.Factory compressionFactory) {
-    super(root, provider, option, compressionFactory);
   }
 
   /**
@@ -163,46 +128,5 @@ public class ArrowStreamWriter extends ArrowWriter {
   @Override
   protected void endInternal(WriteChannel out) throws IOException {
     writeEndOfStream(out, option);
-  }
-
-  @Override
-  protected void ensureDictionariesWritten(DictionaryProvider provider, Set<Long> dictionaryIdsUsed)
-      throws IOException {
-    // write out any dictionaries that have changes
-    for (long id : dictionaryIdsUsed) {
-      Dictionary dictionary = provider.lookup(id);
-      FieldVector vector = dictionary.getVector();
-      if (previousDictionaries.containsKey(id)
-          && VectorEqualsVisitor.vectorEquals(vector, previousDictionaries.get(id))) {
-        // Dictionary was previously written and hasn't changed
-        continue;
-      }
-      writeDictionaryBatch(dictionary);
-      // Store a copy of the vector in case it is later mutated
-      if (previousDictionaries.containsKey(id)) {
-        previousDictionaries.get(id).close();
-      }
-      previousDictionaries.put(id, copyVector(vector));
-    }
-  }
-
-  @Override
-  public void close() {
-    super.close();
-    try {
-      AutoCloseables.close(previousDictionaries.values());
-    } catch (Exception e) {
-      throw new RuntimeException(e);
-    }
-  }
-
-  private static FieldVector copyVector(FieldVector source) {
-    FieldVector copy = source.getField().createVector(source.getAllocator());
-    copy.allocateNew();
-    for (int i = 0; i < source.getValueCount(); i++) {
-      copy.copyFromSafe(i, i, source);
-    }
-    copy.setValueCount(source.getValueCount());
-    return copy;
   }
 }

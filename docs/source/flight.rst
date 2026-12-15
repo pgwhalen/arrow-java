@@ -187,20 +187,21 @@ client's or server's own allocator, and frees it as soon as gRPC has sent it.
 So compressing needs no memory from the writer's allocator, and holds on to
 nothing once the writer is done.
 
-Sending messages from an ArrowWriter
-------------------------------------
+Sending messages from an ArrowBatchWriter
+-----------------------------------------
 
-A stream can also be started with an ``ArrowWriter`` constructed without a
-channel, instead of a root. Flight starts the writer with itself as the
-writer's ``MessageOutput``. Each ``putNext`` then calls the writer's
-``writeBatch()`` and sends the messages it writes. The writer's ``IpcOption``
-applies as it does for a root: Flight compresses the root's contents and the
-dictionaries as it sends them. The writer's ``bytesWritten()`` counts the bytes of
-the Flight messages sent.
+A stream can also be started with an ``ArrowBatchWriter`` instead of a root.
+``ArrowBatchWriter`` is the base class of ``ArrowWriter``: it writes the IPC
+messages of a root (its schema, dictionaries and record batches) to a
+``MessageOutput``, where ``ArrowWriter`` writes them as an IPC stream or file to
+a channel. Flight starts the writer with itself as the output, and each
+``putNext`` then calls the writer's ``writeBatch()`` and sends the messages it
+writes. The writer's ``IpcOption`` applies as it does for a root: Flight
+compresses the root's contents and the dictionaries as it sends them.
 
 .. code-block:: Java
 
-    try (ArrowStreamWriter writer = new ArrowStreamWriter(root, dictionaries,
+    try (ArrowBatchWriter writer = new ArrowBatchWriter(root, dictionaries,
         IpcOption.DEFAULT.withCompression(CodecType.ZSTD))) {
       listener.start(writer); // sends the schema
       while (loadNextBatch(root)) {
@@ -213,7 +214,7 @@ This lets an application send record batches that it already has as
 ``ArrowRecordBatch`` objects, for example batches compressed once and cached,
 or read from a compressed IPC file, without loading them into a
 ``VectorSchemaRoot``, which would decompress them and compress them again. A
-subclass of ``ArrowWriter`` overrides ``writeBatch()`` to call the protected
+subclass of ``ArrowBatchWriter`` overrides ``writeBatch()`` to call the protected
 ``writeBatch(ArrowRecordBatch)``, which writes a batch as it is. Combined with an
 ``ArrowReader`` subclass that keeps each batch as it was read (by overriding
 ``loadRecordBatch``), an IPC file can be served without being decompressed:
@@ -229,7 +230,7 @@ subclass of ``ArrowWriter`` overrides ``writeBatch()`` to call the protected
       }
     }
 
-    class RawBatchWriter extends ArrowStreamWriter {
+    class RawBatchWriter extends ArrowBatchWriter {
       final RawBatchReader reader;
       // ... constructor: super(reader.getVectorSchemaRoot(), reader, option)
       @Override

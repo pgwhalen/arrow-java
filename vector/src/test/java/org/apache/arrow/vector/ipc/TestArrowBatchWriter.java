@@ -49,11 +49,8 @@ import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
 
-/**
- * An {@link ArrowWriter} constructed without a channel writes its messages to the {@link
- * ArrowWriter.MessageOutput} it is started with.
- */
-public class TestArrowWriterMessageOutput extends BaseFileTest {
+/** An {@link ArrowBatchWriter} writes its messages to the output it is started with. */
+public class TestArrowBatchWriter extends BaseFileTest {
 
   private static final DictionaryEncoding ENCODING =
       new DictionaryEncoding(1L, false, new ArrowType.Int(32, true));
@@ -67,7 +64,7 @@ public class TestArrowWriterMessageOutput extends BaseFileTest {
                   Collections.emptyList())));
 
   /** Records what it is given. */
-  private static final class RecordingOutput implements ArrowWriter.MessageOutput {
+  private static final class RecordingOutput implements ArrowBatchWriter.MessageOutput {
     final List<String> messages = new ArrayList<>();
     Schema schema;
     CompressionCodec dictionaryCodec;
@@ -96,11 +93,6 @@ public class TestArrowWriterMessageOutput extends BaseFileTest {
       batchCodecs.add(codec);
       batchCompression.add(batch.getBodyCompression().getCodec());
     }
-
-    @Override
-    public long bytesWritten() {
-      return 10L * messages.size();
-    }
   }
 
   @Test
@@ -108,15 +100,13 @@ public class TestArrowWriterMessageOutput extends BaseFileTest {
     final RecordingOutput output = new RecordingOutput();
     try (VectorSchemaRoot root = VectorSchemaRoot.create(SCHEMA, allocator);
         DictionaryProvider.MapDictionaryProvider provider = dictionaries();
-        ArrowStreamWriter writer =
-            new ArrowStreamWriter(
+        ArrowBatchWriter writer =
+            new ArrowBatchWriter(
                 root,
                 provider,
                 IpcOption.DEFAULT.withCompression(CodecType.ZSTD),
                 TestArrowWriterCompressionOption.IDENTITY_FACTORY)) {
-      assertEquals(0, writer.bytesWritten());
       // Not started with an output, it has nowhere to write.
-      assertThrows(IllegalStateException.class, writer::start);
       assertThrows(IllegalStateException.class, writer::writeBatch);
 
       writer.start(output);
@@ -127,12 +117,15 @@ public class TestArrowWriterMessageOutput extends BaseFileTest {
         // Not a batch of the schema, but the writer does not check: it is passed on as it is.
         writer.writeBatch(asIs);
       }
-      writer.end();
-      // As the output counts.
-      assertEquals(40, writer.bytesWritten());
+      // The dictionary is written again only once it changes.
+      writer.writeBatch();
+      final VarCharVector values = (VarCharVector) provider.lookup(ENCODING.getId()).getVector();
+      values.setSafe(0, "c".getBytes(StandardCharsets.UTF_8));
+      writer.writeBatch();
     }
-    // No framing: end() writes nothing.
-    assertEquals(Arrays.asList("schema", "dictionary", "batch", "batch"), output.messages);
+    assertEquals(
+        Arrays.asList("schema", "dictionary", "batch", "batch", "batch", "dictionary", "batch"),
+        output.messages);
     // In message format: the dictionary-encoded field has the dictionary's value type.
     assertEquals(new ArrowType.Utf8(), output.schema.getFields().get(1).getType());
     assertEquals(CodecType.ZSTD, output.dictionaryCodec.getCodecType());
@@ -143,18 +136,18 @@ public class TestArrowWriterMessageOutput extends BaseFileTest {
     assertNull(output.batchCodecs.get(1));
   }
 
-  /** A writer without a channel can be closed without being started. */
+  /** A writer can be closed without being started. */
   @Test
   public void testCloseUnstarted() throws Exception {
     try (VectorSchemaRoot root = VectorSchemaRoot.create(SCHEMA, allocator);
         DictionaryProvider.MapDictionaryProvider provider = dictionaries()) {
-      new ArrowStreamWriter(root, provider, IpcOption.DEFAULT).close();
+      new ArrowBatchWriter(root, provider, IpcOption.DEFAULT).close();
     }
   }
 
-  /** A writer with a channel writes to it, and cannot be started with an output. */
+  /** An ArrowWriter writes to its channel, and cannot be started with an output. */
   @Test
-  public void testChannelWriterRejectsOutput() throws Exception {
+  public void testArrowWriterRejectsOutput() throws Exception {
     final Schema schema = new Schema(Collections.singletonList(SCHEMA.getFields().get(0)));
     try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator);
         ArrowStreamWriter writer =

@@ -19,7 +19,7 @@ package org.apache.arrow.flight;
 import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.dictionary.DictionaryProvider;
-import org.apache.arrow.vector.ipc.ArrowWriter;
+import org.apache.arrow.vector.ipc.ArrowBatchWriter;
 import org.apache.arrow.vector.ipc.message.ArrowRecordBatch;
 import org.apache.arrow.vector.ipc.message.IpcOption;
 
@@ -78,38 +78,37 @@ public interface OutboundStreamListener {
 
   /**
    * Start sending the messages that the given writer writes, rather than the contents of a {@link
-   * VectorSchemaRoot}: each {@link #putNext()} calls {@link ArrowWriter#writeBatch()}, and sends
-   * what it writes.
+   * VectorSchemaRoot}: each {@link #putNext()} calls {@link ArrowBatchWriter#writeBatch()}, and
+   * sends what it writes.
    *
-   * <p>This method must be called before all others, except {@link #putMetadata(ArrowBuf)}. The
-   * writer must have been constructed without a channel (e.g. {@link
-   * org.apache.arrow.vector.ipc.ArrowStreamWriter#ArrowStreamWriter(VectorSchemaRoot,
-   * DictionaryProvider, IpcOption)}) and not started: this starts it with this listener as its
-   * {@link ArrowWriter.MessageOutput}, which sends the schema. Its {@link
-   * ArrowWriter#bytesWritten()} then counts the bytes of the Flight messages it has sent, once gRPC
-   * has serialized them.
+   * <p>This method must be called before all others, except {@link #putMetadata(ArrowBuf)}. It
+   * starts the writer with this listener as its {@link ArrowBatchWriter.MessageOutput}, which sends
+   * the schema, so the writer must not have been started. An {@link
+   * org.apache.arrow.vector.ipc.ArrowWriter}, which writes an IPC stream or file to a channel,
+   * cannot be used.
    *
    * <p>The writer's {@link IpcOption} applies as in {@link #start(VectorSchemaRoot,
    * DictionaryProvider, IpcOption)}: if it requests compression, Flight compresses the root's
-   * contents and the dictionaries as it sends them. A subclass of {@link ArrowWriter} can send
+   * contents and the dictionaries as it sends them. A subclass of {@link ArrowBatchWriter} can send
    * other record batches, e.g. compressed in advance, cached, or read from an IPC stream without
-   * being decompressed, by overriding {@link ArrowWriter#writeBatch()} to call {@link
-   * ArrowWriter#writeBatch(ArrowRecordBatch)}. Such batches are sent as they are, with their own
-   * codec, and are checked against the schema.
+   * being decompressed, by overriding {@link ArrowBatchWriter#writeBatch()} to call {@link
+   * ArrowBatchWriter#writeBatch(ArrowRecordBatch)}. Such batches are sent as they are, with their
+   * own codec, and are checked against the schema.
    *
    * <p>The application keeps ownership of the writer, and closes it once the stream is done (after
    * {@link #completed()} or {@link #error(Throwable)}). Closing it sends nothing.
    *
    * @param writer The writer.
-   * @throws IllegalStateException if the writer has a channel, or has already been started.
+   * @throws IllegalStateException if the writer is an ArrowWriter, or has already been started.
    */
-  default void start(ArrowWriter writer) {
+  default void start(ArrowBatchWriter writer) {
     throw new UnsupportedOperationException("Not yet implemented.");
   }
 
   /**
    * Send the current contents of the associated {@link VectorSchemaRoot}, or, if the stream was
-   * started with an {@link ArrowWriter}, what its {@link ArrowWriter#writeBatch()} writes.
+   * started with an {@link ArrowBatchWriter}, what its {@link ArrowBatchWriter#writeBatch()}
+   * writes.
    *
    * <p>This will not necessarily block until the message is actually sent; it may buffer messages
    * in memory. Use {@link #isReady()} to check if there is backpressure and avoid excessive
@@ -119,13 +118,13 @@ public interface OutboundStreamListener {
 
   /**
    * Send the current contents of the associated {@link VectorSchemaRoot} alongside
-   * application-defined metadata, or, if the stream was started with an {@link ArrowWriter}, the
-   * record batch that its {@link ArrowWriter#writeBatch()} writes.
+   * application-defined metadata, or, if the stream was started with an {@link ArrowBatchWriter},
+   * the record batch that its {@link ArrowBatchWriter#writeBatch()} writes.
    *
    * @param metadata The metadata to send. Ownership of the buffer is transferred to the Flight
    *     implementation.
    * @throws IllegalStateException if the stream was started with a writer and {@link
-   *     ArrowWriter#writeBatch()} wrote no record batch.
+   *     ArrowBatchWriter#writeBatch()} wrote no record batch.
    * @throws IllegalArgumentException if the stream was started with a writer and it wrote a record
    *     batch, given as it is, that does not match the schema.
    */

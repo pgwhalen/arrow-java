@@ -208,9 +208,9 @@ public abstract class ArrowReader implements DictionaryProvider, AutoCloseable {
    *
    * <p>This is called with each record batch as it is read, before it is decompressed, and takes
    * ownership of it. A subclass can override it to keep the batch as it was read instead of loading
-   * it, e.g. to pass compressed batches on to an {@link ArrowWriter} without decompressing them
-   * (see {@link ArrowWriter#writeBatch(ArrowRecordBatch)}). The root is then left empty, but
-   * dictionaries are still loaded, so the reader can still be the writer's {@link
+   * it, e.g. to pass compressed batches on to an {@link ArrowBatchWriter} without decompressing
+   * them (see {@link ArrowBatchWriter#writeBatch(ArrowRecordBatch)}). The root is then left empty,
+   * but dictionaries are still loaded, so the reader can still be the writer's {@link
    * DictionaryProvider}.
    *
    * @param batch the record batch to load, which this method must close
